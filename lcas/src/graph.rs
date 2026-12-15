@@ -1,8 +1,9 @@
 //! Dependency graph and dominator trees over it, at three levels:
 //!
 //! * `name`: one node per declaration (an inductive block is one node).
-//! * `fold`: generated declarations (`_proof_N`, `match_N`, `eq_1`, ...) are
-//!   folded into the declaration they were generated for.
+//! * `fold`: generated auxiliaries (`_proof_N`, `match_N`, ...) declared before
+//!   their owner are folded into it. Ones declared after it (equation lemmas,
+//!   made on first use) stay separate: they depend on the owner.
 //! * `stmt`: `fold`, plus hand-written theorems with the same canonical
 //!   statement, and hand-written definitions with the same content, merged
 //!   into one node. Every such merge is backed by a kernel-checkable bridge
@@ -154,7 +155,7 @@ fn union(p: &mut [u32], a: u32, b: u32) {
 
 /// The declaration a generated name belongs to: strip trailing components
 /// until a declared, hand-written name is left.
-fn owner(name: &str, by_name: &FxHashMap<&str, u32>) -> Option<u32> {
+pub fn owner(name: &str, by_name: &FxHashMap<&str, u32>) -> Option<u32> {
     let mut s = name;
     while let Some(dot) = s.rfind('.') {
         s = &s[..dot];
@@ -175,7 +176,11 @@ pub fn classes(decls: &[DeclRow], level: Level) -> (Vec<u32>, usize) {
         let by_name: FxHashMap<&str, u32> = decls.iter().enumerate().map(|(i, d)| (d.name.as_str(), i as u32)).collect();
         for (i, d) in decls.iter().enumerate() {
             if is_generated(&d.name) {
-                if let Some(o) = owner(&d.name, &by_name) {
+                // Only auxiliaries created while the owner was elaborated
+                // (declared before it) are part of it. Equation lemmas and
+                // the like are made later, on first use, and depend on the
+                // owner's dependents; folding them would make cycles.
+                if let Some(o) = owner(&d.name, &by_name).filter(|&o| (i as u32) < o) {
                     union(&mut p, i as u32, o);
                 }
             }
@@ -222,8 +227,8 @@ pub struct Analysis {
     pub n_edges: usize,
 }
 
-pub fn analyse(decls: &[DeclRow], edges: &[(u32, u32)], level: Level, root_decl: u32) -> Analysis {
-    let (cls, n) = classes(decls, level);
+/// Edges between nodes of a level, without self-loops or repeats.
+pub fn node_edges(cls: &[u32], edges: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut e: Vec<(u32, u32)> = edges
         .iter()
         .map(|&(s, d)| (cls[s as usize], cls[d as usize]))
@@ -231,6 +236,12 @@ pub fn analyse(decls: &[DeclRow], edges: &[(u32, u32)], level: Level, root_decl:
         .collect();
     e.sort_unstable();
     e.dedup();
+    e
+}
+
+pub fn analyse(decls: &[DeclRow], edges: &[(u32, u32)], level: Level, root_decl: u32) -> Analysis {
+    let (cls, n) = classes(decls, level);
+    let e = node_edges(&cls, edges);
     let succ = Csr::from_edges(n, &e);
     let pred = succ.reversed(n);
     let root = cls[root_decl as usize];
@@ -275,10 +286,10 @@ pub fn load(dir: &Path) -> (Vec<DeclRow>, Vec<(u32, u32)>) {
 }
 
 /// Representative name of a node: a hand-written member, the shortest.
-fn rep_names(decls: &[DeclRow], a: &Analysis) -> Vec<String> {
-    let mut rep: Vec<Option<usize>> = vec![None; a.n];
+pub fn rep_names(decls: &[DeclRow], cls: &[u32], n: usize) -> Vec<String> {
+    let mut rep: Vec<Option<usize>> = vec![None; n];
     for (i, d) in decls.iter().enumerate() {
-        let c = a.cls[i] as usize;
+        let c = cls[i] as usize;
         let better = match rep[c] {
             None => true,
             Some(j) => {
@@ -300,7 +311,7 @@ pub fn run(dir: &Path, level: Level, root: &str, top: usize, chains: &[String]) 
         std::process::exit(1)
     };
     let a = analyse(&decls, &edges, level, root_decl as u32);
-    let names = rep_names(&decls, &a);
+    let names = rep_names(&decls, &a.cls, a.n);
     let reached = a.tree.reached;
     let reached_decls: u64 = a.dominated[a.root as usize];
     println!(

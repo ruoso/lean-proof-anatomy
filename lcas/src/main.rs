@@ -4,6 +4,7 @@
 //!   lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 //!   lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...
+//!   lcas fanout OUTDIR [--level L] [--root NAME] [--project PREFIX]... [--max-nodes N] [--min-frac F]
 //!
 //! `scan` streams a lean4export 3.x NDJSON export, computes L0 content hashes
 //! for every declaration and L1 canonical statements and clauses for every
@@ -15,6 +16,7 @@
 mod bridge;
 mod canon;
 mod dom;
+mod fanout;
 mod graph;
 mod hash;
 mod parse;
@@ -35,7 +37,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]..."
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--level L] [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N]"
     );
     std::process::exit(2)
 }
@@ -52,6 +54,57 @@ fn main() {
                     usage();
                 }
                 bridge::run(&PathBuf::from(&args[2]), &PathBuf::from(&args[3]), 1 << 31)
+            }
+            Some("balance") => {
+                if args.len() < 3 {
+                    usage();
+                }
+                let (mut prefixes, mut top) = (Vec::new(), 30usize);
+                let mut it = args[3..].iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--project" => prefixes.push(it.next().unwrap_or_else(|| usage()).clone()),
+                        "--library" => {
+                            let n = report::load_library(&PathBuf::from(it.next().unwrap_or_else(|| usage())));
+                            eprintln!("library names: {}", n);
+                        }
+                        "--top" => top = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                        _ => usage(),
+                    }
+                }
+                fanout::run_balance(&PathBuf::from(&args[2]), &prefixes, top)
+            }
+            Some("fanout") => {
+                if args.len() < 3 {
+                    usage();
+                }
+                let mut o = fanout::Opts {
+                    level: graph::Level::Name,
+                    root: "riemannHypothesis".to_string(),
+                    prefixes: Vec::new(),
+                    max_nodes: 600,
+                    min_frac: 0.002,
+                    max_children: 40,
+                    top_pairs: 12,
+                };
+                let mut it = args[3..].iter();
+                while let Some(a) = it.next() {
+                    let mut val = || it.next().unwrap_or_else(|| usage()).clone();
+                    match a.as_str() {
+                        "--level" => o.level = graph::Level::parse(&val()).unwrap_or_else(|| usage()),
+                        "--root" => o.root = val(),
+                        "--project" => o.prefixes.push(val()),
+                        "--library" => {
+                            let n = report::load_library(&PathBuf::from(val()));
+                            eprintln!("library names: {}", n);
+                        }
+                        "--max-nodes" => o.max_nodes = val().parse().unwrap_or_else(|_| usage()),
+                        "--min-frac" => o.min_frac = val().parse().unwrap_or_else(|_| usage()),
+                        "--max-children" => o.max_children = val().parse().unwrap_or_else(|_| usage()),
+                        _ => usage(),
+                    }
+                }
+                fanout::run(&PathBuf::from(&args[2]), &o)
             }
             Some("dom") => {
                 if args.len() < 3 {

@@ -760,7 +760,7 @@ mod graph_levels {
 
     #[test]
     fn generated_declarations_fold_into_their_owner() {
-        let d = rows(&[("L", Some("sL")), ("foo", Some("sF")), ("foo._proof_1", Some("sP")), ("bar._proof_1", Some("sP")), ("bar", Some("sB")), ("root", Some("sR"))]);
+        let d = rows(&[("L", Some("sL")), ("foo._proof_1", Some("sP")), ("foo", Some("sF")), ("bar._proof_1", Some("sP")), ("bar", Some("sB")), ("root", Some("sR"))]);
         let (cls, n) = classes(&d, Level::Fold);
         assert_eq!(cls[idx(&d, "foo._proof_1") as usize], cls[idx(&d, "foo") as usize]);
         assert_eq!(n, 4);
@@ -795,4 +795,197 @@ fn refs_collect_distinct_declarations() {
     // (the visited marks are per walk).
     refs.collect(&t.st, &[e], 1, &mut out);
     assert_eq!(out, vec![0, 2]);
+}
+
+// --------------------------------------------------------------- fanout
+
+mod fanout {
+    use crate::dom::Csr;
+    use crate::fanout::{scc, Dag};
+    use crate::permute::Rng;
+    use std::collections::HashSet;
+
+    fn ident(n: usize) -> Vec<u32> {
+        (0..n as u32).collect()
+    }
+
+    fn dag(n: usize, e: &[(u32, u32)]) -> (Dag, Vec<u32>) {
+        Dag::new(n, e, vec![1; n], vec![1; n])
+    }
+
+    #[test]
+    fn child_depending_on_sibling_makes_shared() {
+        // v -> a, v -> b, a -> b, b -> x, a -> y
+        let (mut d, c) = dag(5, &[(0, 1), (0, 2), (1, 2), (2, 3), (1, 4)]);
+        let f = d.fanout(c[0], &ident(d.n), 4);
+        let get = |node: usize| f.children.iter().find(|s| s.node == c[node]).unwrap().clone();
+        let (a, b) = (get(1), get(2));
+        assert_eq!((a.closure, a.exclusive), (4, 2), "a reaches a,b,x,y; only a,y are its own");
+        assert_eq!((b.closure, b.exclusive), (2, 0), "b and x are also reached through a");
+        assert_eq!(f.total, 4);
+    }
+
+    #[test]
+    fn cycles_are_collapsed() {
+        // 0 -> 1 <-> 2 -> 3, 0 -> 4
+        let g = Csr::from_edges(5, &[(0, 1), (1, 2), (2, 1), (2, 3), (0, 4)]);
+        let (comp, n) = scc(5, &g);
+        assert_eq!(n, 4);
+        assert_eq!(comp[1], comp[2]);
+        // every edge goes to an equal or lower component
+        for &(a, b) in &[(0u32, 1u32), (1, 2), (2, 1), (2, 3), (0, 4)] {
+            assert!(comp[a as usize] >= comp[b as usize]);
+        }
+        let (mut d, c) = dag(5, &[(0, 1), (1, 2), (2, 1), (2, 3), (0, 4)]);
+        let f = d.fanout(c[0], &ident(d.n), 4);
+        let s = f.children.iter().find(|s| s.node == c[1]).unwrap();
+        assert_eq!((s.closure, s.exclusive), (3, 3), "{{1,2}} weighs 2, plus 3");
+    }
+
+    /// Masks against one BFS per child, on random graphs with cycles and
+    /// with more than 64 children.
+    #[test]
+    fn matches_per_child_search() {
+        let mut rng = Rng::new(42);
+        for round in 0..30 {
+            let n = 60 + rng.below(200);
+            let mut e = Vec::new();
+            let k = if round % 3 == 0 { 70 + rng.below(60) } else { 1 + rng.below(20) };
+            for i in 1..=k.min(n - 1) {
+                e.push((0u32, i as u32));
+            }
+            for _ in 0..n * 3 {
+                let a = 1 + rng.below(n - 1);
+                let b = 1 + rng.below(n - 1);
+                // mostly forward edges, some backward ones for cycles
+                if a < b || rng.below(10) == 0 {
+                    e.push((a as u32, b as u32));
+                }
+            }
+            e.sort_unstable();
+            e.dedup();
+            e.retain(|(a, b)| a != b);
+            let g = Csr::from_edges(n, &e);
+            let reach = |s: u32| {
+                let mut seen = HashSet::from([s]);
+                let mut st = vec![s];
+                while let Some(x) = st.pop() {
+                    for &y in g.neighbours(x) {
+                        if seen.insert(y) {
+                            st.push(y);
+                        }
+                    }
+                }
+                seen
+            };
+            let (mut d, comp) = dag(n, &e);
+            let root = comp[0];
+            let f = d.fanout(root, &ident(d.n), 12);
+            // node-level truth, mapped to components (0 is never in a cycle:
+            // nothing points to it)
+            let kids: Vec<u32> = g.neighbours(0).to_vec();
+            let sets: Vec<HashSet<u32>> = kids.iter().map(|&c| reach(c)).collect();
+            for s in &f.children {
+                // children of the component of 0 are components; find the
+                // node-level children in that component
+                let members: Vec<usize> = (0..kids.len()).filter(|&i| comp[kids[i] as usize] == s.node).collect();
+                assert!(!members.is_empty());
+                let mine: HashSet<u32> = sets[members[0]].clone();
+                let others: HashSet<u32> = (0..kids.len())
+                    .filter(|&j| comp[kids[j] as usize] != s.node)
+                    .flat_map(|j| sets[j].iter().copied())
+                    .collect();
+                assert_eq!(s.closure, mine.len() as u64, "round {} closure", round);
+                assert_eq!(s.exclusive, mine.difference(&others).count() as u64, "round {} exclusive", round);
+            }
+        }
+    }
+}
+
+#[test]
+fn late_equation_lemmas_do_not_fold_into_cycles() {
+    use crate::graph::{classes, DeclRow, Level};
+    // f; g uses f; f.eq_1 is generated later, when g's proof unfolds f, and
+    // mentions g's helper. Folding it into f would give f -> g -> f.
+    let d: Vec<DeclRow> = ["f", "g", "f.eq_1"].iter().map(|n| DeclRow { name: n.to_string(), key: None }).collect();
+    let (cls, n) = classes(&d, Level::Fold);
+    assert_eq!(n, 3);
+    assert_ne!(cls[2], cls[0]);
+}
+
+#[test]
+fn fanout_groups_auxiliaries_with_their_owner() {
+    use crate::fanout::Dag;
+    // Name-level DAG (indices as in an export: dependencies first).
+    // 0 x, 1 y, 2 z, 3 foo._proof_1 -> x, 4 foo -> {3, y}, 5 bar -> z,
+    // 6 foo._proof_2 -> y (used by v directly, not by foo), 7 v -> {4, 5, 6}
+    let e = [(3, 0), (4, 3), (4, 1), (5, 2), (6, 1), (7, 4), (7, 5), (7, 6)];
+    let (mut d, comp) = Dag::new(8, &e, vec![1; 8], vec![1; 8]);
+    assert_eq!(d.n, 8, "name level is acyclic");
+    // group by component id: aux 3 and 6 are shown as foo (4)
+    let mut group = vec![0u32; 8];
+    for i in 0..8 {
+        group[comp[i] as usize] = comp[i];
+    }
+    group[comp[3] as usize] = comp[4];
+    group[comp[6] as usize] = comp[4];
+    let f = d.fanout(comp[7], &group, 8);
+    assert_eq!(f.children.len(), 2, "foo (with its aux) and bar");
+    let foo = f.children.iter().find(|c| c.node == comp[4]).unwrap();
+    // foo row = union of closure(foo) = {foo, aux1, x, y} and closure(aux2) = {aux2, y}
+    assert_eq!((foo.closure, foo.exclusive), (5, 5));
+    // Expanding foo: its own part is foo and aux1 (reachable through the
+    // group); aux2 is not reachable from foo, so it is not part of it.
+    let f = d.fanout(comp[4], &group, 8);
+    assert_eq!((f.own, f.total), (2, 2), "own foo+aux1; children x and y");
+}
+
+/// The exhaustive bitset pass agrees with the per-node fan-out, with groups.
+#[test]
+fn balances_match_fanout() {
+    use crate::fanout::{balances, Dag};
+    use crate::permute::Rng;
+    let mut rng = Rng::new(7);
+    for _round in 0..25 {
+        let n = 40 + rng.below(160);
+        let mut e = Vec::new();
+        for s in 1..n {
+            for _ in 0..rng.below(5) {
+                e.push((s as u32, rng.below(s) as u32));
+            }
+        }
+        e.sort_unstable();
+        e.dedup();
+        let is_proj: Vec<bool> = (0..n).map(|_| rng.below(3) > 0).collect();
+        // some nodes are auxiliaries of a later owner
+        let mut group: Vec<u32> = (0..n as u32).collect();
+        for v in 0..n.saturating_sub(1) {
+            if rng.below(6) == 0 {
+                group[v] = (v + 1 + rng.below(n - v - 1)) as u32;
+            }
+        }
+        for v in 0..n {
+            // owners are their own group (no chains)
+            if group[group[v] as usize] != group[v] {
+                group[v] = v as u32;
+            }
+        }
+        let want: Vec<bool> = (0..n).map(|v| is_proj[v] && group[v] == v as u32).collect();
+        let b = balances(n, &e, &is_proj, &group, &want);
+        let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
+        let (mut d, comp) = Dag::new(n, &e, vec![1; n], wp);
+        assert_eq!(d.n, n);
+        let cgroup: Vec<u32> = {
+            let mut g = vec![0u32; n];
+            for v in 0..n {
+                g[comp[v] as usize] = comp[group[v] as usize];
+            }
+            g
+        };
+        for x in &b {
+            let f = d.fanout(comp[x.node as usize], &cgroup, 0);
+            let big = f.children.iter().map(|c| c.closure_proj).max().unwrap_or(0);
+            assert_eq!((x.total, x.biggest, x.children as usize), (f.total_proj, big, f.children.len()), "node {}", x.node);
+        }
+    }
 }
