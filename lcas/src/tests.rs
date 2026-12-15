@@ -1,0 +1,679 @@
+//! Tests, one section per level: L0 content hashes, L1 canonical statements,
+//! components, clauses, the subsumption index, and the permutation
+//! self-check. Terms are written with named variables and converted to
+//! de Bruijn indices by `Tc::build`.
+
+use crate::canon::{Canon, Hashing, Role};
+use crate::hash::H;
+use crate::parse::{Decl, DeclKind, IndType};
+use crate::permute;
+use crate::report::{analyze_bucket, is_generated, is_project, subset, unprivate};
+use crate::store::{Level, Store, K};
+use std::collections::HashMap;
+
+#[derive(Clone)]
+enum T {
+    V(&'static str),
+    C(&'static str),
+    A(Box<T>, Vec<T>),
+    Pi(&'static str, Box<T>, Box<T>),
+    Lam(&'static str, Box<T>, Box<T>),
+    Sort(u32),
+    Nat(u64),
+}
+use T::*;
+
+fn v(x: &'static str) -> T {
+    V(x)
+}
+fn c(x: &'static str) -> T {
+    C(x)
+}
+fn ap(f: T, args: Vec<T>) -> T {
+    A(Box::new(f), args)
+}
+fn app(f: &'static str, args: Vec<T>) -> T {
+    ap(C(f), args)
+}
+fn pi(x: &'static str, t: T, b: T) -> T {
+    Pi(x, Box::new(t), Box::new(b))
+}
+fn lam(x: &'static str, t: T, b: T) -> T {
+    Lam(x, Box::new(t), Box::new(b))
+}
+fn nat() -> T {
+    c("Nat")
+}
+
+struct Tc {
+    st: Store,
+    h: Hashing,
+    names: HashMap<String, u32>,
+    _dir: std::path::PathBuf,
+}
+
+impl Tc {
+    fn new() -> Tc {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "lcas-test-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::new(&dir, 1 << 16);
+        Tc { st, h: Hashing::new(), names: HashMap::new(), _dir: dir }
+    }
+
+    fn name(&mut self, s: &str) -> u32 {
+        if let Some(&n) = self.names.get(s) {
+            return n;
+        }
+        // Dotted names become a chain of components.
+        let mut pre = 0;
+        for part in s.split('.') {
+            pre = self.st.push_name(pre, part);
+        }
+        self.names.insert(s.to_string(), pre);
+        pre
+    }
+
+    fn build(&mut self, t: &T, ctx: &mut Vec<&'static str>) -> u32 {
+        match t {
+            V(x) => {
+                let p = ctx.iter().rposition(|y| y == x).unwrap_or_else(|| panic!("unbound {}", x));
+                self.st.push(K::BVar, (ctx.len() - 1 - p) as u32, 0, 0)
+            }
+            C(x) => {
+                let n = self.name(x);
+                self.st.push(K::Const, n, 0, 0)
+            }
+            A(f, args) => {
+                let mut e = self.build(f, ctx);
+                for a in args {
+                    let ea = self.build(a, ctx);
+                    e = self.st.push(K::App, e, ea, 0);
+                }
+                e
+            }
+            Pi(x, ty, b) | Lam(x, ty, b) => {
+                let et = self.build(ty, ctx);
+                ctx.push(x);
+                let eb = self.build(b, ctx);
+                ctx.pop();
+                let k = if matches!(t, Pi(..)) { K::Pi } else { K::Lam };
+                self.st.push(k, et, eb, 0)
+            }
+            Sort(l) => self.st.push(K::Sort, *l, 0, 0),
+            Nat(n) => {
+                let li = self.st.lit_hash.len() as u32;
+                self.st.lit_hash.push(crate::hash::Hasher::new(b"nat").bytes(n.to_string().as_bytes()).done());
+                self.st.push(K::NatLit, li, 0, 0)
+            }
+        }
+    }
+
+    /// `∀ binders, concl`
+    fn stmt(&mut self, binders: &[(&'static str, T)], concl: T) -> u32 {
+        let mut t = concl;
+        for (x, ty) in binders.iter().rev() {
+            t = pi(x, ty.clone(), t);
+        }
+        self.build(&t, &mut Vec::new())
+    }
+
+    fn thm_decl(&mut self, name: &str, ty: u32, lps: Vec<u32>) -> Decl {
+        let n = self.name(name);
+        let val = self.st.push(K::Sort, 0, 0, 0);
+        Decl { kind: DeclKind::Thm, name: n, level_params: lps, ty, value: Some(val), extra: String::new(), types: vec![], ctors: vec![], recs: vec![] }
+    }
+
+    fn thm(&mut self, name: &str, binders: &[(&'static str, T)], concl: T) -> (H, Canon, Vec<Canon>) {
+        let ty = self.stmt(binders, concl);
+        let d = self.thm_decl(name, ty, vec![]);
+        let content = self.h.declare(&self.st, &d);
+        let (whole, clauses) = self.h.statement(&self.st, &d);
+        (content, whole, clauses)
+    }
+}
+
+// ---------------------------------------------------------------- L0
+
+#[test]
+fn l0_ignores_binder_names_and_info() {
+    let mut t = Tc::new();
+    let a = t.stmt(&[("x", nat())], app("P", vec![v("x")]));
+    let b = t.stmt(&[("y", nat())], app("P", vec![v("y")]));
+    // Same shape with implicit binder info.
+    let ib = t.st.a(b);
+    let bb = t.st.b(b);
+    let b2 = t.st.push(K::Pi, ib, bb, 1);
+    t.h.set_context_pub(&[]);
+    let (ha, hb, hb2) = (t.h.l0(&t.st, a), t.h.l0(&t.st, b), t.h.l0(&t.st, b2));
+    assert_eq!(ha, hb);
+    assert_eq!(ha, hb2);
+}
+
+#[test]
+fn l0_distinguishes_structure() {
+    let mut t = Tc::new();
+    let a = t.stmt(&[("x", nat()), ("y", nat())], app("R", vec![v("x"), v("y")]));
+    let b = t.stmt(&[("x", nat()), ("y", nat())], app("R", vec![v("y"), v("x")]));
+    t.h.set_context_pub(&[]);
+    assert_ne!(t.h.l0(&t.st, a), t.h.l0(&t.st, b));
+}
+
+#[test]
+fn l0_theorems_are_their_statement() {
+    let mut t = Tc::new();
+    let (ha, _, _) = t.thm("foo", &[("x", nat())], app("P", vec![v("x")]));
+    let (hb, _, _) = t.thm("bar", &[("y", nat())], app("P", vec![v("y")]));
+    assert_eq!(ha, hb, "renamed theorem with the same statement must share content");
+    // A term mentioning foo hashes like the same term mentioning bar.
+    let ea = t.build(&app("Q", vec![c("foo")]), &mut vec![]);
+    let eb = t.build(&app("Q", vec![c("bar")]), &mut vec![]);
+    t.h.set_context_pub(&[]);
+    assert_eq!(t.h.l0(&t.st, ea), t.h.l0(&t.st, eb));
+}
+
+#[test]
+fn l0_universe_parameters_are_positional() {
+    let mut t = Tc::new();
+    let (u, w) = (t.name("u"), t.name("w"));
+    t.st.set_level(1, Level::Param(u));
+    t.st.set_level(2, Level::Param(w));
+    let a = t.stmt(&[("α", Sort(1))], app("P", vec![v("α")]));
+    let b = t.stmt(&[("β", Sort(2))], app("P", vec![v("β")]));
+    let da = t.thm_decl("a", a, vec![u]);
+    let db = t.thm_decl("b", b, vec![w]);
+    assert_eq!(t.h.declare(&t.st, &da), t.h.declare(&t.st, &db));
+}
+
+#[test]
+fn l0_inductives_are_generative() {
+    let mut t = Tc::new();
+    let mk = |t: &mut Tc, name: &str| -> H {
+        let ty = t.build(&Sort(0), &mut vec![]);
+        let n = t.name(name);
+        let d = Decl {
+            kind: DeclKind::Inductive,
+            name: n,
+            level_params: vec![],
+            ty,
+            value: None,
+            extra: String::new(),
+            types: vec![IndType { name: n, nparams: 0, nindices: 0, ty }],
+            ctors: vec![],
+            recs: vec![],
+        };
+        t.h.declare(&t.st, &d)
+    };
+    let (a, b) = (mk(&mut t, "Empty1"), mk(&mut t, "Empty2"));
+    assert_ne!(a, b, "structurally identical inductive types with different names are different types");
+}
+
+#[test]
+fn l0_definitions_merge_by_content() {
+    let mut t = Tc::new();
+    let mk = |t: &mut Tc, name: &str| -> H {
+        let ty = t.build(&pi("x", nat(), nat()), &mut vec![]);
+        let val = t.build(&lam("x", nat(), app("Nat.succ", vec![v("x")])), &mut vec![]);
+        let n = t.name(name);
+        let d = Decl { kind: DeclKind::Def, name: n, level_params: vec![], ty, value: Some(val), extra: "\"safe\"".into(), types: vec![], ctors: vec![], recs: vec![] };
+        t.h.declare(&t.st, &d)
+    };
+    let (a, b) = (mk(&mut t, "f"), mk(&mut t, "g"));
+    assert_eq!(a, b);
+}
+
+// ---------------------------------------------------------------- L1
+
+fn le(a: T, b: T) -> T {
+    app("LE.le", vec![a, b])
+}
+fn eq(a: T, b: T) -> T {
+    app("Eq", vec![a, b])
+}
+
+#[test]
+fn l1_binder_permutation_is_invisible() {
+    let mut t = Tc::new();
+    let (c1, a, _) = t.thm(
+        "antisymm",
+        &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", le(v("b"), v("a")))],
+        eq(v("a"), v("b")),
+    );
+    // Same lemma with the binders reordered: b first, hypotheses swapped.
+    let (c2, b, _) = t.thm(
+        "antisymm'",
+        &[("b", nat()), ("a", nat()), ("h2", le(v("b"), v("a"))), ("h1", le(v("a"), v("b")))],
+        eq(v("a"), v("b")),
+    );
+    assert_ne!(c1, c2, "L0 sees the reordering");
+    assert_eq!(a.stmt, b.stmt, "L1 does not");
+    // a is v0 and b is v1 in both, wherever they sit.
+    assert_eq!(a.roles[0], Role::Num(0));
+    assert_eq!(a.roles[1], Role::Num(1));
+    assert_eq!(b.roles[0], Role::Num(1));
+    assert_eq!(b.roles[1], Role::Num(0));
+}
+
+#[test]
+fn l1_does_not_merge_different_statements() {
+    let mut t = Tc::new();
+    let (_, a, _) = t.thm("antisymm", &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", le(v("b"), v("a")))], eq(v("a"), v("b")));
+    let (_, b, _) = t.thm("refl2", &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("a"))), ("h2", le(v("b"), v("b")))], eq(v("a"), v("b")));
+    assert_ne!(a.stmt, b.stmt);
+    assert_eq!(a.key, b.key, "same conclusion and variable types");
+    assert_ne!(a.comps, b.comps);
+}
+
+#[test]
+fn l1_numbering_closes_over_binder_types() {
+    let mut t = Tc::new();
+    // ∀ (n : Nat) (x : Fin n), Q x  — n is reached through x's type.
+    let (_, a, _) = t.thm("fin", &[("n", nat()), ("x", app("Fin", vec![v("n")]))], app("Q", vec![v("x")]));
+    assert_eq!(a.roles, vec![Role::Num(1), Role::Num(0)]);
+    assert!(a.comps.is_empty());
+}
+
+#[test]
+fn l1_symmetric_statements_are_alpha_equivalent() {
+    let mut t = Tc::new();
+    let add = |x: T, y: T| app("HAdd.hAdd", vec![x, y]);
+    let (_, a, _) = t.thm("c1", &[("a", nat()), ("b", nat())], eq(add(v("a"), v("b")), add(v("b"), v("a"))));
+    let (_, b, _) = t.thm("c2", &[("a", nat()), ("b", nat())], eq(add(v("b"), v("a")), add(v("a"), v("b"))));
+    assert_eq!(a.stmt, b.stmt);
+}
+
+#[test]
+fn l1_nested_binders_in_the_conclusion() {
+    let mut t = Tc::new();
+    // ∀ a, ∃ y, R a y   vs   the same with the outer binder renamed.
+    let ex = |x: &'static str, body: T| app("Exists", vec![lam(x, nat(), body)]);
+    let (_, a, _) = t.thm("e1", &[("a", nat())], ex("y", app("R", vec![v("a"), v("y")])));
+    let (_, b, _) = t.thm("e2", &[("z", nat())], ex("w", app("R", vec![v("z"), v("w")])));
+    let (_, c_, _) = t.thm("e3", &[("a", nat())], ex("y", app("R", vec![v("y"), v("a")])));
+    assert_eq!(a.stmt, b.stmt);
+    assert_ne!(a.stmt, c_.stmt);
+}
+
+// ---------------------------------------------------------- components
+
+#[test]
+fn components_extra_hypothesis_anywhere_is_a_superset() {
+    let mut t = Tc::new();
+    let d = |x: T| app("D", vec![x]);
+    let p = |x: T| app("P", vec![x]);
+    let r = |x: T, y: T| app("R", vec![x, y]);
+    let (_, foo, _) = t.thm("foo", &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", p(v("b")))], r(v("a"), v("b")));
+    let (_, alt, _) = t.thm(
+        "foo_alt",
+        &[("a", nat()), ("hD", d(v("a"))), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", p(v("b")))],
+        r(v("a"), v("b")),
+    );
+    assert_eq!(foo.key, alt.key);
+    assert_eq!(alt.comps.len(), foo.comps.len() + 1);
+    assert!(subset(&foo.comps, &alt.comps));
+}
+
+#[test]
+fn components_unrelated_hypothesis_only_variable_does_not_disturb() {
+    let mut t = Tc::new();
+    let lt = |x: T, y: T| app("LT.lt", vec![x, y]);
+    let p = |x: T| app("P", vec![x]);
+    let q = |x: T| app("Q", vec![x]);
+    let dvd = |x: T, y: T| app("Dvd.dvd", vec![x, y]);
+    let (_, foo, _) = t.thm("foo", &[("a", nat()), ("m", nat()), ("hm", lt(v("a"), v("m"))), ("hp", p(v("m")))], q(v("a")));
+    let (_, alt, _) = t.thm(
+        "foo_alt",
+        &[("a", nat()), ("k", nat()), ("hk", dvd(v("k"), v("a"))), ("m", nat()), ("hm", lt(v("a"), v("m"))), ("hp", p(v("m")))],
+        q(v("a")),
+    );
+    assert_eq!(foo.key, alt.key);
+    assert_eq!(foo.comps.len(), 1, "m with its two hypotheses is one component");
+    assert_eq!(alt.comps.len(), 2);
+    assert!(subset(&foo.comps, &alt.comps));
+    // The m-component itself is independent of binder order.
+    let (_, perm, _) = t.thm("foo_perm", &[("m", nat()), ("hp", p(v("m"))), ("a", nat()), ("hm", lt(v("a"), v("m")))], q(v("a")));
+    assert_eq!(foo.stmt, perm.stmt);
+}
+
+#[test]
+fn components_constraint_on_existing_variable_changes_it() {
+    let mut t = Tc::new();
+    let lt = |x: T, y: T| app("LT.lt", vec![x, y]);
+    let p = |x: T| app("P", vec![x]);
+    let q = |x: T| app("Q", vec![x]);
+    let ne0 = |x: T| app("Ne", vec![x, Nat(0)]);
+    let (_, foo, _) = t.thm("foo", &[("a", nat()), ("m", nat()), ("hm", lt(v("a"), v("m"))), ("hp", p(v("m")))], q(v("a")));
+    let (_, alt, _) =
+        t.thm("foo_alt", &[("a", nat()), ("m", nat()), ("hm", lt(v("a"), v("m"))), ("hp", p(v("m"))), ("h0", ne0(v("m")))], q(v("a")));
+    assert_eq!(foo.key, alt.key);
+    assert!(!subset(&foo.comps, &alt.comps), "documented limitation: needs component embedding");
+}
+
+#[test]
+fn components_ties_are_counted() {
+    let mut t = Tc::new();
+    let p = |x: T| app("P", vec![x]);
+    let q = |x: T| app("Q", vec![x]);
+    let r = |x: T, y: T| app("R", vec![x, y]);
+    // m1, m2 occur only in hypotheses with identical provisional shapes.
+    let (_, a, _) = t.thm(
+        "tie",
+        &[("a", nat()), ("m1", nat()), ("m2", nat()), ("h1", p(v("m1"))), ("h2", p(v("m2"))), ("h3", r(v("m1"), v("m2")))],
+        q(v("a")),
+    );
+    assert!(a.ties > 0);
+}
+
+// -------------------------------------------------------------- clauses
+
+#[test]
+fn clauses_split_conjunctions() {
+    let mut t = Tc::new();
+    t.h.and_name = t.name("And");
+    let p = |x: T| app("P", vec![x]);
+    let q = |x: T| app("Q", vec![x]);
+    let (_, both, clauses) = t.thm("both", &[("a", nat())], app("And", vec![p(v("a")), q(v("a"))]));
+    let (_, onlyp, none) = t.thm("onlyp", &[("a", nat())], p(v("a")));
+    assert!(none.is_empty(), "no split without a conjunction");
+    assert_eq!(clauses.len(), 2);
+    assert_ne!(both.key, onlyp.key);
+    assert_eq!(clauses[0].key, onlyp.key, "the first conjunct is the same clause as onlyp");
+    assert_eq!(clauses[0].comps, onlyp.comps);
+}
+
+#[test]
+fn clauses_binders_of_sibling_conjuncts_become_components() {
+    let mut t = Tc::new();
+    t.h.and_name = t.name("And");
+    let p = |x: T| app("P", vec![x]);
+    let (_, _, clauses) = t.thm("pair", &[("a", nat()), ("b", nat())], app("And", vec![p(v("a")), p(v("b"))]));
+    // Each clause numbers its own variable; the other is a dead component.
+    assert_eq!(clauses[0].key, clauses[1].key);
+    assert_eq!(clauses[0].comps.len(), 1);
+}
+
+// ---------------------------------------------------------- subsumption
+
+#[test]
+fn subsumption_multiset_inclusion() {
+    assert!(subset(&[], &[1, 2]));
+    assert!(subset(&[1, 2], &[1, 2, 3]));
+    assert!(subset(&[2, 2], &[1, 2, 2]));
+    assert!(!subset(&[2, 2], &[1, 2, 3]));
+    assert!(!subset(&[4], &[1, 2, 3]));
+}
+
+#[test]
+fn subsumption_bucket_relations() {
+    // classes: {}, {1}, {1,2}, {1,3}, {1,2,3}
+    let classes: Vec<Vec<H>> = vec![vec![], vec![1], vec![1, 2], vec![1, 3], vec![1, 2, 3]];
+    let r = analyze_bucket(&classes, &vec![false; classes.len()], 50);
+    assert_eq!(r.general[0], None);
+    assert_eq!(r.general[1], Some(0));
+    assert_eq!(r.general[4], Some(0), "most general subsumer is the empty class");
+    assert_eq!(r.n_general[4], 4);
+    assert!(r.near.contains(&(2, 3)), "{{1,2}} and {{1,3}} differ in one component");
+    assert!(!r.near.contains(&(1, 2)), "different sizes are not near pairs");
+}
+
+#[test]
+fn subsumption_inverted_index_agrees_with_brute_force() {
+    // Force the inverted-index path with > 4000 classes and compare.
+    let mut rng = permute::Rng::new(7);
+    let mut classes: Vec<Vec<H>> = (0..9000)
+        .map(|_| {
+            let n = rng.below(6);
+            let mut c: Vec<H> = (0..n).map(|_| rng.below(40) as H).collect();
+            c.sort();
+            c
+        })
+        .collect();
+    classes.sort();
+    classes.dedup();
+    assert!(classes.len() > 4000, "must exercise the inverted-index path, got {}", classes.len());
+    let small = classes;
+    let r = analyze_bucket(&small, &vec![false; small.len()], 50);
+    for (b, cb) in small.iter().enumerate() {
+        let n = small.iter().enumerate().filter(|&(a, ca)| a != b && ca.len() < cb.len() && subset(ca, cb)).count();
+        assert_eq!(r.n_general[b] as usize, n, "class {:?}", cb);
+    }
+}
+
+#[test]
+fn subsumption_prefers_written_subsumers() {
+    // {} is generated-only, {1} is written: the written one is preferred
+    // even though {} is more general.
+    let classes: Vec<Vec<H>> = vec![vec![], vec![1], vec![1, 2]];
+    let r = analyze_bucket(&classes, &[false, true, false], 50);
+    assert_eq!(r.general[2], Some(1));
+    assert_eq!(r.n_general[2], 2);
+}
+
+#[test]
+fn report_name_classes() {
+    assert!(is_generated("_private.Mathlib.Foo.0.Commute.mul_pow._simp_1_3"));
+    assert!(is_generated("LinearMap.mk₂._proof_1"));
+    assert!(is_generated("Nat.add.match_1"));
+    assert!(is_generated("foo.eq_1"));
+    assert!(is_generated("foo.eq_def"));
+    assert!(is_generated("LinearMap.definition._proof_2._@.Mathlib.X.3313153336._hygCtx._hyg.2"));
+    assert!(is_generated("New.diagonal_blocks_mul_radical._abel_1_1"));
+    assert!(!is_generated("_private.Lib.X.0.New.star_inequality"), "privacy is not generation");
+    assert!(!is_generated("New.star_inequality"));
+    assert!(!is_generated("Nat.eq_zero_of_le_zero"), "eq_ followed by words is a real name");
+    assert!(!is_generated("proof_irrel_heq"));
+    assert_eq!(unprivate("_private.Lib.GaloisRep.Main.SplitCase.0.New.GaloisRep.exists_rep"), "New.GaloisRep.exists_rep");
+    let p = vec!["New.".to_string()];
+    assert!(is_project("_private.Lib.X.0.New.foo", &p));
+    assert!(is_project("New.foo", &p));
+    assert!(!is_project("Newton.foo", &p));
+    assert!(!is_project("_private.Mathlib.X.0.foo", &p));
+}
+
+// ----------------------------------------------------------- self-check
+
+#[test]
+fn selfcheck_random_permutations() {
+    let mut t = Tc::new();
+    let lt = |x: T, y: T| app("LT.lt", vec![x, y]);
+    let p = |x: T| app("P", vec![x]);
+    let ty = t.stmt(
+        &[
+            ("n", nat()),
+            ("m", nat()),
+            ("x", app("Fin", vec![v("n")])),
+            ("h1", lt(v("n"), v("m"))),
+            ("k", nat()),
+            ("h2", p(v("k"))),
+            ("h3", lt(v("k"), v("m"))),
+        ],
+        app("Q", vec![v("x"), v("m")]),
+    );
+    let mut rng = permute::Rng::new(42);
+    let mut same = 0;
+    for _ in 0..200 {
+        match permute::check(&mut t.st, &mut t.h, ty, &[], &mut rng) {
+            permute::Outcome::Same => same += 1,
+            permute::Outcome::Identity => {}
+            permute::Outcome::Mismatch(m) => panic!("{}", m),
+        }
+    }
+    assert!(same > 100);
+}
+
+// -------------------------------------------------------------- bridges
+
+mod bridges {
+    use super::*;
+    use crate::bridge::{map_positions, verify, Emitter, Side};
+    use crate::parse::{parse_line, Rec_};
+
+    fn side(t: &mut Tc, name: &str, binders: &[(&'static str, T)], concl: T) -> (Side, Canon) {
+        let ty = t.stmt(binders, concl);
+        let d = t.thm_decl(name, ty, vec![]);
+        t.h.declare(&t.st, &d);
+        let (whole, _) = t.h.statement(&t.st, &d);
+        (Side { name: d.name, ty, lps: vec![] }, whole)
+    }
+
+    #[test]
+    fn permuted_statement_bridges() {
+        let mut t = Tc::new();
+        let (a, ca) = side(&mut t, "A", &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", le(v("b"), v("a")))], eq(v("a"), v("b")));
+        let (b, cb) = side(&mut t, "B", &[("b", nat()), ("a", nat()), ("h2", le(v("b"), v("a"))), ("h1", le(v("a"), v("b")))], eq(v("a"), v("b")));
+        let m = map_positions(&ca, &cb).expect("maps");
+        assert_eq!(m, vec![1, 0, 3, 2]);
+        assert!(verify(&t.st, &mut t.h, &a, &b, &m));
+        let mut sw = m.clone();
+        sw.swap(0, 1);
+        assert!(!verify(&t.st, &mut t.h, &a, &b, &sw), "a swapped mapping must fail the structural check");
+    }
+
+    #[test]
+    fn subsumption_bridges_and_ignores_extra_binders() {
+        let mut t = Tc::new();
+        let d = |x: T| app("D", vec![x]);
+        let p = |x: T| app("P", vec![x]);
+        let r = |x: T, y: T| app("R", vec![x, y]);
+        let (a, ca) = side(&mut t, "foo", &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", p(v("b")))], r(v("a"), v("b")));
+        let (b, cb) = side(
+            &mut t,
+            "foo_alt",
+            &[("a", nat()), ("hD", d(v("a"))), ("b", nat()), ("h1", le(v("a"), v("b"))), ("h2", p(v("b")))],
+            r(v("a"), v("b")),
+        );
+        let m = map_positions(&ca, &cb).expect("maps");
+        assert_eq!(m, vec![0, 2, 3, 4], "hD (position 1) is not used");
+        assert!(verify(&t.st, &mut t.h, &a, &b, &m));
+        // The other direction is not a subsumption.
+        assert!(map_positions(&cb, &ca).is_none());
+    }
+
+    #[test]
+    fn different_conclusions_do_not_map() {
+        let mut t = Tc::new();
+        let p = |x: T| app("P", vec![x]);
+        let q = |x: T| app("Q", vec![x]);
+        let (_, ca) = side(&mut t, "A", &[("a", nat())], p(v("a")));
+        let (_, cb) = side(&mut t, "B", &[("a", nat())], q(v("a")));
+        assert!(map_positions(&ca, &cb).is_none());
+    }
+
+    #[test]
+    fn emitted_records_parse_back() {
+        let mut t = Tc::new();
+        let (a, ca) = side(&mut t, "A", &[("a", nat()), ("b", nat()), ("h1", le(v("a"), v("b")))], le(v("a"), v("b")));
+        let (b, cb) = side(&mut t, "B", &[("b", nat()), ("a", nat()), ("h1", le(v("a"), v("b")))], le(v("a"), v("b")));
+        let m = map_positions(&ca, &cb).unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut em = Emitter::new(&mut buf, &t.st);
+            em.bridge(&t.st, &t.h, "b0", &a, &b, &m);
+        }
+        let text = String::from_utf8(buf).unwrap();
+        let mut decls = Vec::new();
+        for line in text.lines() {
+            if let Rec_::Decl(d) = parse_line(&mut t.st, line.as_bytes()) {
+                decls.push(d);
+            }
+        }
+        assert_eq!(decls.len(), 1);
+        let d = &decls[0];
+        assert_eq!(t.st.name(d.name), "LcasBridge.b0");
+        assert_eq!(d.ty, b.ty, "the bridge proves B's statement");
+        // value = fun _ _ _ => A (bvar for a) (bvar for b) (bvar for h1)
+        let mut e = d.value.unwrap();
+        for _ in 0..3 {
+            assert_eq!(t.st.kind(e), K::Lam);
+            e = t.st.b(e);
+        }
+        let mut args = Vec::new();
+        let head = t.st.app_spine(e, &mut args);
+        assert_eq!(t.st.kind(head), K::Const);
+        assert_eq!(t.st.a(head), a.name);
+        let idx: Vec<u32> = args.iter().map(|&x| t.st.a(x)).collect();
+        // B binders: b=0, a=1, h1=2 under 3 lambdas: a -> bvar 1, b -> bvar 2, h1 -> bvar 0.
+        assert_eq!(idx, vec![1, 2, 0]);
+    }
+}
+
+// ------------------------------------------------------------ fragments
+
+mod fragments {
+    use super::*;
+
+    fn mark_prop(t: &mut Tc, names: &[&str]) {
+        for n in names {
+            let id = t.name(n) as usize;
+            if id >= t.h.prop.len() {
+                t.h.prop.resize(id + 1, false);
+            }
+            t.h.prop[id] = true;
+        }
+    }
+
+    fn proof_decl(t: &mut Tc, name: &str, value: &T) -> Decl {
+        let ty = t.build(&Sort(0), &mut vec![]);
+        let val = t.build(value, &mut vec![]);
+        let n = t.name(name);
+        Decl { kind: DeclKind::Thm, name: n, level_params: vec![], ty, value: Some(val), extra: String::new(), types: vec![], ctors: vec![], recs: vec![] }
+    }
+
+    #[test]
+    fn have_is_found_with_its_context_and_matches_a_lemma() {
+        let mut t = Tc::new();
+        mark_prop(&mut t, &["P", "Q"]);
+        let p = |x: T| app("P", vec![x]);
+        let q = |x: T| app("Q", vec![x]);
+        // fun (a : Nat) (h : P a) => (fun (h2 : Q a) => h2) (pf a h)
+        let value = lam("a", nat(), lam("h", p(v("a")), ap(lam("h2", q(v("a")), v("h2")), vec![app("pf", vec![v("a"), v("h")])])));
+        let d = proof_decl(&mut t, "user", &value);
+        let mut out = Vec::new();
+        t.h.fragments(&t.st, &d, 256, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].kind, b'h');
+        assert_eq!(out[0].depth, 2);
+        assert_eq!(out[0].canon.comps.len(), 1, "h : P a is available context");
+        // The lemma ∀ a, Q a has the same key and no components: it proves the have.
+        let (_, lemma, _) = t.thm("lemma", &[("a", nat())], q(v("a")));
+        assert_eq!(lemma.key, out[0].canon.key);
+        assert!(subset(&lemma.comps, &out[0].canon.comps));
+    }
+
+    #[test]
+    fn data_lets_are_not_claims() {
+        let mut t = Tc::new();
+        mark_prop(&mut t, &["P"]);
+        // fun (a : Nat) => let x : Nat := a; (fun (h : P x) => h) (pf x)
+        // The DSL has no let, so the Let node is assembled by hand.
+        let a_ty = t.build(&nat(), &mut vec![]);
+        let let_ty = t.build(&nat(), &mut vec!["a"]);
+        let let_val = t.build(&v("a"), &mut vec!["a"]);
+        let body = t.build(&ap(lam("h", app("P", vec![v("x")]), v("h")), vec![app("pf", vec![v("x")])]), &mut vec!["a", "x"]);
+        let le_ = t.st.push(K::Let, let_ty, let_val, body);
+        let val = t.st.push(K::Lam, a_ty, le_, 0);
+        let ty = t.build(&Sort(0), &mut vec![]);
+        let n = t.name("user2");
+        let d = Decl { kind: DeclKind::Thm, name: n, level_params: vec![], ty, value: Some(val), extra: String::new(), types: vec![], ctors: vec![], recs: vec![] };
+        let mut out = Vec::new();
+        t.h.fragments(&t.st, &d, 256, &mut out);
+        assert_eq!(out.len(), 1, "only the propositional have, not the data let");
+        assert_eq!(out[0].kind, b'h');
+        assert_eq!(out[0].depth, 2, "context is a and the let-bound x");
+    }
+
+    #[test]
+    fn large_contexts_are_skipped_and_counted() {
+        let mut t = Tc::new();
+        mark_prop(&mut t, &["P"]);
+        let value = lam("a", nat(), lam("b", nat(), ap(lam("h", app("P", vec![v("a")]), v("h")), vec![app("pf", vec![v("a")])])));
+        let d = proof_decl(&mut t, "user3", &value);
+        let mut out = Vec::new();
+        let skipped = t.h.fragments(&t.st, &d, 1, &mut out);
+        assert_eq!((out.len(), skipped), (0, 1));
+    }
+}
