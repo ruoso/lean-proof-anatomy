@@ -71,6 +71,31 @@ pub struct Frag {
     /// Size of the local context.
     pub depth: u32,
     pub canon: Canon,
+    /// Head constant of the claim's proof (under lambdas and applications),
+    /// or u32::MAX.
+    pub via: u32,
+}
+
+/// Head constant of a proof term, looking through lambdas and applications.
+pub fn head_const(st: &Store, mut e: u32) -> u32 {
+    let mut args = Vec::new();
+    loop {
+        e = st.strip(e);
+        match st.kind(e) {
+            K::Lam => e = st.b(e),
+            K::App => {
+                args.clear();
+                e = st.app_spine(e, &mut args);
+                if st.kind(st.strip(e)) != K::Lam {
+                    let h = st.strip(e);
+                    return if st.kind(h) == K::Const { st.a(h) } else { u32::MAX };
+                }
+                return u32::MAX;
+            }
+            K::Const => return st.a(e),
+            _ => return u32::MAX,
+        }
+    }
 }
 
 pub struct Hashing {
@@ -600,7 +625,7 @@ impl Hashing {
         if !seen.insert((e, ctx.len() as u32)) {
             return;
         }
-        let mut claim = |this: &mut Self, ctx: &Vec<u32>, t: u32, kind: u8, out: &mut Vec<Frag>| {
+        let mut claim = |this: &mut Self, ctx: &Vec<u32>, t: u32, pf: u32, kind: u8, out: &mut Vec<Frag>| {
             if !this.is_prop_claim(st, t) {
                 return;
             }
@@ -609,7 +634,7 @@ impl Hashing {
                 return;
             }
             let c = this.canon(st, ctx, t, nlps);
-            out.push(Frag { kind, depth: ctx.len() as u32, canon: c });
+            out.push(Frag { kind, depth: ctx.len() as u32, canon: c, via: head_const(st, pf) });
         };
         match st.kind(e) {
             K::Lam | K::Pi => {
@@ -619,7 +644,7 @@ impl Hashing {
                 ctx.pop();
             }
             K::Let => {
-                claim(self, ctx, st.a(e), b'l', out);
+                claim(self, ctx, st.a(e), st.b(e), b'l', out);
                 self.frag_walk(st, st.a(e), ctx, nlps, max_ctx, seen, out, skipped);
                 self.frag_walk(st, st.b(e), ctx, nlps, max_ctx, seen, out, skipped);
                 ctx.push(st.a(e));
@@ -629,7 +654,7 @@ impl Hashing {
             K::App => {
                 let f = st.strip(st.a(e));
                 if st.kind(f) == K::Lam {
-                    claim(self, ctx, st.a(f), b'h', out);
+                    claim(self, ctx, st.a(f), st.b(e), b'h', out);
                 }
                 self.frag_walk(st, st.a(e), ctx, nlps, max_ctx, seen, out, skipped);
                 self.frag_walk(st, st.b(e), ctx, nlps, max_ctx, seen, out, skipped);

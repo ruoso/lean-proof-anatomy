@@ -1,7 +1,7 @@
 //! lcas: a content-addressed view of a Lean proof export.
 //!
 //!   zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR [--selftest-every N]
-//!   lcas report OUTDIR [--project PREFIX]...
+//!   lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 //!
 //! `scan` streams a lean4export 3.x NDJSON export, computes L0 content hashes
@@ -32,7 +32,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]...\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR"
     );
     std::process::exit(2)
 }
@@ -57,6 +57,10 @@ fn main() {
                 while let Some(a) = it.next() {
                     match a.as_str() {
                         "--project" => prefixes.push(it.next().unwrap_or_else(|| usage()).clone()),
+                        "--library" => {
+                            let n = report::load_library(&PathBuf::from(it.next().unwrap_or_else(|| usage())));
+                            eprintln!("library names: {}", n);
+                        }
                         _ => usage(),
                     }
                 }
@@ -103,7 +107,7 @@ fn scan(args: &[String]) {
     writeln!(fc, "name\tclause\tkey\tcomps").unwrap();
     let mut ff = if fragments {
         let mut w = BufWriter::new(File::create(out.join("frags.tsv")).unwrap());
-        writeln!(w, "name\tkind\tdepth\tkey\tcomps").unwrap();
+        writeln!(w, "name\tkind\tdepth\tkey\tcomps\tvia").unwrap();
         Some(w)
     } else {
         None
@@ -166,7 +170,8 @@ fn scan(args: &[String]) {
             n_frag_skipped += h.fragments(&st, &d, 256, &mut frags) as u64;
             for f in &frags {
                 let comps: Vec<String> = f.canon.comps.iter().map(|&x| hex(x)).collect();
-                writeln!(w, "{}\t{}\t{}\t{}\t{}", name, f.kind as char, f.depth, hex(f.canon.key), comps.join(",")).unwrap();
+                let via = if f.via == u32::MAX { "-".to_string() } else { st.name(f.via) };
+                writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}", name, f.kind as char, f.depth, hex(f.canon.key), comps.join(","), via).unwrap();
             }
             n_frags += frags.len() as u64;
         }

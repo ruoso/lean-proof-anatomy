@@ -14,7 +14,8 @@
 //! the raw counts and are not refactoring targets.
 
 use crate::hash::H;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
@@ -65,7 +66,27 @@ pub fn unprivate(name: &str) -> &str {
     name
 }
 
+// Exact library names (`--library FILE`). When set, every other name is
+// project code and the prefixes are ignored.
+thread_local! {
+    pub static LIBRARY: RefCell<Option<FxHashSet<String>>> = const { RefCell::new(None) };
+}
+
+pub fn set_library(set: FxHashSet<String>) {
+    LIBRARY.with(|l| *l.borrow_mut() = Some(set));
+}
+
+pub fn load_library(path: &Path) -> usize {
+    let set: FxHashSet<String> = BufReader::new(File::open(path).expect("library file")).lines().map(|l| l.unwrap()).filter(|l| !l.is_empty()).collect();
+    let n = set.len();
+    set_library(set);
+    n
+}
+
 pub fn is_project(name: &str, prefixes: &[String]) -> bool {
+    if let Some(r) = LIBRARY.with(|l| l.borrow().as_ref().map(|lib| !lib.contains(name) && !lib.contains(unprivate(name)))) {
+        return r;
+    }
     let n = unprivate(name);
     prefixes.iter().any(|p| n.starts_with(p.as_str()))
 }
@@ -417,7 +438,8 @@ pub fn run(dir: &Path, prefixes: &[String]) {
         for (cl, ids) in m.iter().take(5000) {
             if cl.len() <= comps.len() && best.is_none_or(|b| cl.len() < b.0) && subset(cl, &comps) {
                 let own = |n: &str| base(n) == f[0] || base(n).starts_with(&format!("{}.", f[0]));
-                if let Some(i) = ids.iter().copied().find(|&i| written(&base(&names[i as usize])) && !own(&names[i as usize])) {
+                let cites = |n: &str| f.get(5).is_some_and(|v| *v == base(n));
+                if let Some(i) = ids.iter().copied().find(|&i| written(&base(&names[i as usize])) && !own(&names[i as usize]) && !cites(&names[i as usize])) {
                     best = Some((cl.len(), i));
                 }
             }

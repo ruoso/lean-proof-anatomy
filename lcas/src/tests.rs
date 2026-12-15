@@ -638,6 +638,7 @@ mod fragments {
         assert_eq!(out[0].kind, b'h');
         assert_eq!(out[0].depth, 2);
         assert_eq!(out[0].canon.comps.len(), 1, "h : P a is available context");
+        assert_eq!(t.st.name(out[0].via), "pf", "the have is proved by applying pf");
         // The lemma ∀ a, Q a has the same key and no components: it proves the have.
         let (_, lemma, _) = t.thm("lemma", &[("a", nat())], q(v("a")));
         assert_eq!(lemma.key, out[0].canon.key);
@@ -676,4 +677,17 @@ mod fragments {
         let skipped = t.h.fragments(&t.st, &d, 1, &mut out);
         assert_eq!((out.len(), skipped), (0, 1));
     }
+}
+
+#[test]
+fn library_file_overrides_prefixes() {
+    // Thread-local, so other tests keep the prefix behaviour.
+    use crate::report::{is_project, set_library};
+    let lib: rustc_hash::FxHashSet<String> = ["Nat.succ_le", "Real.pi"].iter().map(|s| s.to_string()).collect();
+    set_library(lib);
+    let none: Vec<String> = vec![];
+    assert!(!is_project("Nat.succ_le", &none));
+    assert!(is_project("Nat.my_new_lemma", &none), "project lemmas in library namespaces");
+    assert!(is_project("GlobalTheory.foo", &none));
+    assert!(!is_project("_private.Mathlib.X.0.Real.pi", &none));
 }
