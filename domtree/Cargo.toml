@@ -1,0 +1,10 @@
+[package]
+name = "domtree"
+version = "0.1.0"
+edition = "2021"
+description = "Dominator-tree analysis of the declaration dependency graph produced by rhgraph"
+
+[dependencies]
+
+[profile.release]
+debug = 1
