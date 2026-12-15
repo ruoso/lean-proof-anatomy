@@ -3,6 +3,7 @@
 //!   zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR [--selftest-every N]
 //!   lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
+//!   lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...
 //!
 //! `scan` streams a lean4export 3.x NDJSON export, computes L0 content hashes
 //! for every declaration and L1 canonical statements and clauses for every
@@ -13,6 +14,8 @@
 
 mod bridge;
 mod canon;
+mod dom;
+mod graph;
 mod hash;
 mod parse;
 mod permute;
@@ -32,7 +35,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]..."
     );
     std::process::exit(2)
 }
@@ -49,6 +52,23 @@ fn main() {
                     usage();
                 }
                 bridge::run(&PathBuf::from(&args[2]), &PathBuf::from(&args[3]), 1 << 31)
+            }
+            Some("dom") => {
+                if args.len() < 3 {
+                    usage();
+                }
+                let (mut level, mut root, mut top, mut chains) = (graph::Level::Stmt, "riemannHypothesis".to_string(), 40usize, Vec::new());
+                let mut it = args[3..].iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--level" => level = it.next().and_then(|s| graph::Level::parse(s)).unwrap_or_else(|| usage()),
+                        "--root" => root = it.next().unwrap_or_else(|| usage()).clone(),
+                        "--top" => top = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                        "--chain" => chains.push(it.next().unwrap_or_else(|| usage()).clone()),
+                        _ => usage(),
+                    }
+                }
+                graph::run(&PathBuf::from(&args[2]), level, &root, top, &chains)
             }
             Some("report") => {
                 let dir = PathBuf::from(args.get(2).unwrap_or_else(|| usage()));
@@ -101,6 +121,8 @@ fn scan(args: &[String]) {
 
     let mut st = Store::new(work, cap);
     let mut h = Hashing::new();
+    let mut refs = graph::Refs::new(work, out, cap);
+    let mut targets: Vec<u32> = Vec::new();
     let mut fd = BufWriter::new(File::create(out.join("decls.tsv")).unwrap());
     let mut fc = BufWriter::new(File::create(out.join("clauses.tsv")).unwrap());
     writeln!(fd, "name\tkind\tcontent\tstmt\tkey\tbinders\tnum\tcomps\tclauses\tties\troles").unwrap();
@@ -133,6 +155,16 @@ fn scan(args: &[String]) {
         let Rec_::Decl(d) = parse_line(&mut st, &line) else { continue };
         n_decls += 1;
         let content = h.declare(&st, &d);
+        {
+            let idx = (n_decls - 1) as u32;
+            refs.declare(&d.all_names(), idx);
+            let mut roots = vec![d.ty];
+            roots.extend(d.value);
+            roots.extend(d.types.iter().map(|t| t.ty));
+            roots.extend(d.ctors.iter().map(|c| c.ty));
+            refs.collect(&st, &roots, idx, &mut targets);
+            refs.write(idx, &targets);
+        }
         let name = st.name(d.name);
         if d.kind != DeclKind::Thm {
             writeln!(fd, "{}\t{}\t{}\t-\t-\t-\t-\t-\t-\t-\t-", name, d.kind.str(), hex(content)).unwrap();
@@ -189,14 +221,15 @@ fn scan(args: &[String]) {
         }
     }
     fd.flush().unwrap();
+    refs.out.flush().unwrap();
     if let Some(w) = ff.as_mut() {
         w.flush().unwrap();
     }
     fc.flush().unwrap();
     let mut fs = File::create(out.join("scan_stats.txt")).unwrap();
     let stats = format!(
-        "fragments\t{}\nfragments_skipped_large_context\t{}\nlines\t{}\nexprs\t{}\ndecls\t{}\ntheorems\t{}\ntheorems_with_ties\t{}\nunknown_refs\t{}\nselftest_same\t{}\nselftest_identity\t{}\nselftest_mismatch\t{}\nseconds\t{:.1}\n",
-        n_frags, n_frag_skipped, n_lines, st.n_exprs, n_decls, n_thms, n_ties, h.unknown_refs, st_same, st_ident, st_bad, t0.elapsed().as_secs_f64()
+        "edges\t{}\nfragments\t{}\nfragments_skipped_large_context\t{}\nlines\t{}\nexprs\t{}\ndecls\t{}\ntheorems\t{}\ntheorems_with_ties\t{}\nunknown_refs\t{}\nselftest_same\t{}\nselftest_identity\t{}\nselftest_mismatch\t{}\nseconds\t{:.1}\n",
+        refs.n_edges, n_frags, n_frag_skipped, n_lines, st.n_exprs, n_decls, n_thms, n_ties, h.unknown_refs, st_same, st_ident, st_bad, t0.elapsed().as_secs_f64()
     );
     fs.write_all(stats.as_bytes()).unwrap();
     eprint!("{}", stats);

@@ -691,3 +691,108 @@ fn library_file_overrides_prefixes() {
     assert!(is_project("GlobalTheory.foo", &none));
     assert!(!is_project("_private.Mathlib.X.0.Real.pi", &none));
 }
+
+// ---------------------------------------------------------------- graph
+
+mod graph_levels {
+    use crate::dom::NONE;
+    use crate::graph::{analyse, classes, DeclRow, Level};
+
+    fn rows(spec: &[(&str, Option<&str>)]) -> Vec<DeclRow> {
+        spec.iter().map(|(n, k)| DeclRow { name: n.to_string(), key: k.map(|s| s.to_string()) }).collect()
+    }
+    fn idx(d: &[DeclRow], n: &str) -> u32 {
+        d.iter().position(|r| r.name == n).unwrap() as u32
+    }
+    fn e(d: &[DeclRow], pairs: &[(&str, &str)]) -> Vec<(u32, u32)> {
+        pairs.iter().map(|(a, b)| (idx(d, a), idx(d, b))).collect()
+    }
+    fn idom_name(d: &[DeclRow], level: Level, edges: &[(u32, u32)], of: &str) -> String {
+        let a = analyse(d, edges, level, idx(d, "root"));
+        let v = a.cls[idx(d, of) as usize];
+        let p = a.tree.idom[v as usize];
+        assert!(p != NONE);
+        // name of some member of p
+        let m = (0..d.len()).find(|&i| a.cls[i] == p).unwrap();
+        d[m].name.clone()
+    }
+
+    /// root uses u1 and u2; u1 needs A, u2 needs A2, a copy of A (same
+    /// statement); both copies use lemma L. By name, L belongs to nobody but
+    /// the root; with statements merged, L is A's private support.
+    #[test]
+    fn duplicates_give_ownership_back() {
+        let d = rows(&[("L", Some("sL")), ("A", Some("sA")), ("A2", Some("sA")), ("u1", Some("s1")), ("u2", Some("s2")), ("root", Some("sR"))]);
+        let g = e(&d, &[("root", "u1"), ("root", "u2"), ("u1", "A"), ("u2", "A2"), ("A", "L"), ("A2", "L")]);
+        assert_eq!(idom_name(&d, Level::Name, &g, "L"), "root");
+        assert_eq!(idom_name(&d, Level::Fold, &g, "L"), "root");
+        assert_eq!(idom_name(&d, Level::Stmt, &g, "L"), "A");
+        let a = analyse(&d, &g, Level::Stmt, idx(&d, "root"));
+        assert_eq!(a.dominated[a.cls[idx(&d, "A") as usize] as usize], 3, "A, A2 and L");
+    }
+
+    /// A wrapper with the same statement as what it wraps adds a spine step by
+    /// name and none by statement.
+    #[test]
+    fn wrapper_chains_collapse() {
+        let d = rows(&[("core", Some("sC")), ("core_alt", Some("sC")), ("core_alt_alt", Some("sC")), ("root", Some("sR"))]);
+        let g = e(&d, &[("root", "core_alt_alt"), ("core_alt_alt", "core_alt"), ("core_alt", "core")]);
+        let depth = |level| {
+            let a = analyse(&d, &g, level, idx(&d, "root"));
+            a.tree.depth[a.cls[idx(&d, "core") as usize] as usize]
+        };
+        assert_eq!(depth(Level::Name), 3);
+        assert_eq!(depth(Level::Stmt), 1);
+    }
+
+    /// A merged copy that avoids a lemma removes that lemma's dominance: the
+    /// proof could have gone around it.
+    #[test]
+    fn merging_can_remove_unnecessary_dominators() {
+        let d = rows(&[("X", Some("sX")), ("B", Some("sB")), ("B2", Some("sB")), ("M", Some("sM")), ("root", Some("sR"))]);
+        // root -> M -> B -> X ; B2 (same statement as B) proves X directly
+        // and is only used elsewhere: root -> B2 -> X.
+        let g = e(&d, &[("root", "M"), ("M", "B"), ("B", "X"), ("root", "B2"), ("B2", "X")]);
+        assert_eq!(idom_name(&d, Level::Name, &g, "B"), "M");
+        let s = idom_name(&d, Level::Stmt, &g, "B");
+        assert_eq!(s, "root", "B's statement is reachable without M");
+    }
+
+    #[test]
+    fn generated_declarations_fold_into_their_owner() {
+        let d = rows(&[("L", Some("sL")), ("foo", Some("sF")), ("foo._proof_1", Some("sP")), ("bar._proof_1", Some("sP")), ("bar", Some("sB")), ("root", Some("sR"))]);
+        let (cls, n) = classes(&d, Level::Fold);
+        assert_eq!(cls[idx(&d, "foo._proof_1") as usize], cls[idx(&d, "foo") as usize]);
+        assert_eq!(n, 4);
+        // Generated declarations do not merge by statement, so foo and bar
+        // stay apart even though their _proof_1 statements are equal.
+        let (cls, _) = classes(&d, Level::Stmt);
+        assert_ne!(cls[idx(&d, "foo") as usize], cls[idx(&d, "bar") as usize]);
+    }
+
+    #[test]
+    fn non_mergeable_kinds_stay_apart() {
+        let d = rows(&[("I1", None), ("I2", None), ("root", Some("sR"))]);
+        let (_, n) = classes(&d, Level::Stmt);
+        assert_eq!(n, 3);
+    }
+}
+
+#[test]
+fn refs_collect_distinct_declarations() {
+    let mut t = Tc::new();
+    let (p, q, nat_) = (t.name("P"), t.name("Q"), t.name("Nat"));
+    let mut refs = crate::graph::Refs::new(&t._dir, &t._dir, 1 << 16);
+    refs.declare(&[nat_], 0);
+    refs.declare(&[p], 1);
+    refs.declare(&[q], 2);
+    // ∀ a : Nat, P a → P a ∧ Q a   (P mentioned three times)
+    let e = t.stmt(&[("a", nat()), ("h", app("P", vec![v("a")]))], app("And", vec![app("P", vec![v("a")]), app("Q", vec![v("a")])]));
+    let mut out = Vec::new();
+    refs.collect(&t.st, &[e], 3, &mut out);
+    assert_eq!(out, vec![0, 1, 2], "And is undeclared and dropped; P once");
+    // A declaration's own index is never an edge, and a second walk works
+    // (the visited marks are per walk).
+    refs.collect(&t.st, &[e], 1, &mut out);
+    assert_eq!(out, vec![0, 2]);
+}
