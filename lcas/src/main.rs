@@ -3,6 +3,7 @@
 //!   zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR [--selftest-every N] [--fragments] [--jobs N]
 //!   lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
+//!   lcas classify OUTDIR --out LIBRARY_FILE [--reference REF_OUTDIR --reference-project PREFIX] [--known NAMES_FILE]
 //!   lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...
 //!   lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--max-nodes N] [--min-frac F]
 //!
@@ -20,13 +21,14 @@ use hash::hex;
 use parse::{parse_line, DeclKind, Rec_};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
+use rustc_hash::FxHashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N] [--work DIR] [--block-bits N] [--jobs N]"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas classify OUTDIR --out LIBRARY_FILE [--reference REF_OUTDIR --reference-project PREFIX]... [--known NAMES_FILE]... [--library-module M]...\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N] [--work DIR] [--block-bits N] [--jobs N]"
     );
     std::process::exit(2)
 }
@@ -97,6 +99,71 @@ fn main() {
                     }
                 }
                 fanout::run(&PathBuf::from(&args[2]), &o)
+            }
+            Some("classify") => {
+                if args.len() < 3 {
+                    usage();
+                }
+                let dir = PathBuf::from(&args[2]);
+                let (mut out, mut known, mut refs, mut ref_prefixes) = (None, FxHashSet::default(), Vec::new(), Vec::new());
+                let mut modules: Vec<String> = lcas::classify::LIBRARY_MODULES.iter().map(|s| s.to_string()).collect();
+                let mut it = args[3..].iter();
+                while let Some(a) = it.next() {
+                    let mut val = || it.next().unwrap_or_else(|| usage()).clone();
+                    match a.as_str() {
+                        "--out" => out = Some(PathBuf::from(val())),
+                        "--known" => {
+                            for l in BufReader::new(File::open(val()).expect("--known file")).lines() {
+                                let l = l.unwrap();
+                                if !l.is_empty() {
+                                    known.insert(l);
+                                }
+                            }
+                        }
+                        "--reference" => refs.push(PathBuf::from(val())),
+                        "--reference-project" => ref_prefixes.push(val()),
+                        "--library-module" => modules.push(val()),
+                        _ => usage(),
+                    }
+                }
+                let Some(out) = out else { usage() };
+                if !refs.is_empty() && ref_prefixes.is_empty() {
+                    eprintln!("--reference needs --reference-project PREFIX");
+                    usage();
+                }
+                // A reference edition's library: its declarations outside the
+                // project prefixes.
+                for r in &refs {
+                    let before = known.len();
+                    for line in BufReader::new(File::open(r.join("decls.tsv")).expect("reference decls.tsv")).lines().skip(1) {
+                        let line = line.unwrap();
+                        let name = line.split('\t').next().unwrap();
+                        if !report::is_project(name, &ref_prefixes) {
+                            known.insert(name.to_string());
+                        }
+                    }
+                    eprintln!("{}: {} library names", r.display(), known.len() - before);
+                }
+                let (decls, edges) = graph::load(&dir);
+                let names: Vec<&str> = decls.iter().map(|d| d.name.as_str()).collect();
+                let o = lcas::classify::classify(&names, &edges, &known, &modules);
+                let mut w = BufWriter::new(File::create(&out).expect("--out file"));
+                let mut nl = 0;
+                for (i, &x) in names.iter().enumerate() {
+                    if !o.project[i] {
+                        writeln!(w, "{}", x).unwrap();
+                        nl += 1;
+                    }
+                }
+                w.flush().unwrap();
+                println!("{} declarations; {} project namespaces", names.len(), o.project_namespaces.len());
+                println!("{:>9} {:>9}  decided by", "project", "library");
+                for (r, p, l) in &o.by_rule {
+                    println!("{:>9} {:>9}  {}", p, l, r);
+                }
+                println!("total: {} project, {} library -> {}", names.len() - nl, nl, out.display());
+                let top: Vec<String> = o.project_namespaces.iter().take(20).map(|(t, c)| format!("{} ({})", t, c)).collect();
+                println!("largest project namespaces: {}", top.join(", "));
             }
             Some("dom") => {
                 if args.len() < 3 {

@@ -177,6 +177,12 @@ zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR --fragments
 # duplicate groups, subsumption, near pairs, fragment matches
 lcas report OUTDIR --project New.          # or --library NAMES_FILE
 
+# a project without a common name prefix (the original export): split it
+# from its libraries using another edition whose library is known, private
+# names' modules, project namespaces and, last, dependencies
+lcas classify OUTDIR --reference REF_OUTDIR --reference-project New. --out library.txt
+lcas report OUTDIR --library library.txt   # the other commands take --library too
+
 # bridges as NDJSON, ready to append to the export and check with a kernel
 zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 

@@ -1481,3 +1481,23 @@ mod partition {
         }
     }
 }
+
+#[test]
+fn classify_rules() {
+    use crate::classify::{classify, LIBRARY_MODULES};
+    let names = [
+        "Nat.add_comm",                          // 0 known library name
+        "_private.Mathlib.Algebra.X.0.Foo.bar",  // 1 private, library module
+        "_private.Proof.Main.0.Upper.lemma1",    // 2 private, project module: Upper is a project namespace
+        "Upper.lemma2",                          // 3 project namespace
+        "Nat.helper",                            // 4 Nat: a library namespace, so undecided; uses 3 -> project
+        "loose",                                 // 5 undecided; uses only 0 -> library
+        "_private.Proof.Main.0.Nat.extra",       // 6 private in a project module, but Nat is library: no namespace evidence
+    ];
+    let edges = [(4, 3), (5, 0)];
+    let known: rustc_hash::FxHashSet<String> = ["Nat.add_comm".to_string()].into_iter().collect();
+    let modules: Vec<String> = LIBRARY_MODULES.iter().map(|s| s.to_string()).collect();
+    let o = classify(&names, &edges, &known, &modules);
+    assert_eq!(o.project, vec![false, false, true, true, true, false, true]);
+    assert_eq!(o.project_namespaces, vec![("Upper".to_string(), 1)]);
+}
