@@ -1,6 +1,8 @@
 # Reading a machine-written Lean proof with code-analysis tools
 
-This repository applies large-scale code-analysis techniques to the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude. It works on the human-readable edition of that proof ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)): 216,571 declarations including Mathlib, of which 20,131 are hand-written project theorems.
+This repository applies large-scale code-analysis techniques to the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude. It works on two editions of that proof:
+- the human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)): 216,571 declarations including Mathlib, of which 20,131 are hand-written project theorems;
+- the original export, as the machine wrote it: 1,468,418 declarations, of which 680,197 are hand-written project theorems ([below](#what-it-finds-in-the-original-machine-written-proof)).
 
 The proof is too large to read front to back, so we ask the questions a refactoring tool would ask about a codebase:
 
@@ -156,6 +158,69 @@ Its other names are listed as duplicates. A node counts as project code if its r
 
 Dominator analysis on this graph doesn't credit a lemma as "needed" when an identical lemma elsewhere would do.
 
+## What it finds in the original machine-written proof
+
+The same analysis runs on the original export: 1,468,418 declarations in 7.7 GB of compressed `lean4export` NDJSON. Scanning it took 61 minutes on 12 worker threads. Its declarations share no project prefix, so `lcas classify` separates project from library code. It takes the readable edition's library names as known, then uses private names' modules, project namespaces and, last, dependencies. That gives 1,255,011 project and 213,407 library declarations.
+
+| | readable edition | original |
+|---|---:|---:|
+| declarations | 216,571 | 1,468,418 |
+| content nodes | 189,547 | 1,134,842 |
+| project content nodes | 39,015 | 945,254 |
+| … with a hand-written name | 25,727 | 726,012 |
+| hand-written project theorems | 20,131 | 680,197 |
+| … restating another hand-written project theorem (L1) | 26 (0.1%) | **190,180 (28%)** |
+| … restating a library theorem | 2 | 166 |
+| most copies of one statement | 2 | 242 |
+| hand-written clauses that are special cases of another | 35 | 14,062 |
+| near pairs between hand-written clauses | 478 | 85,904 |
+| inline claims provable by an existing lemma | 555 | 66,534 |
+| claims proved inline in several hand-written declarations, with no lemma | 797 | 144,257 (14,158 in 5 or more) |
+| project content nodes the root needs | 99.97% | 98.4% |
+| axioms | `propext`, `Quot.sound`, `Classical.choice` | the same three |
+
+What this says:
+
+- **Nothing is assumed.** Both exports use only Lean's three standard axioms, so no `sorry` either. Namespaces such as `UpperTheory.LiteratureTheorems` hold proved theorems, not postulates.
+- **The original is 28 times larger, and much of it is restatement.** It has 726,012 hand-written project nodes against the readable edition's 25,727. 28% of its hand-written theorems restate another hand-written theorem. Inside proofs, 144,257 claims are proved inline in several places without ever becoming a lemma.
+- **The same small facts are restated across the codebase.** A composition law, `GlobalTheory.spMap_comp_spMap`, is stated 242 times in 228 namespaces (`GlobalTheory.HomDescent.spMap_comp`, `Formalism.L2.PjFree.spMap_comp'`, …), and `conj_conj` 105 times in 103 namespaces. 1,740 of the 2,939 hand-written names containing `_alt` share their statement or content with another declaration. These are extract-a-lemma refactorings at a scale no reviewer could find by reading.
+- **The repetition is not dead code.** After copies are merged, 98.4% of the project's content is still needed by the root. The proof re-derives what it needs where it needs it. It doesn't carry abandoned attempts.
+- **The readable edition is far less repetitive, mostly at the level of whole theorems.** Scaled to each edition's size, a hand-written theorem in the original restates another about 200 times as often. It is a special case of another about 12 times as often. An inline claim in its proofs is repeated elsewhere without a lemma about 3.5 times as often, and is provable by an existing lemma about 2.3 times as often.
+
+### Its shape
+
+Dominators on the content graph (`lcas dom --library`). Each step dominates the next, and counts are content nodes reachable from the root only through that step:
+
+| dominates | node |
+|---:|---|
+| 1,119,515 | `riemannHypothesis` (3 names) |
+| 1,070,868 | `LFunction_ne_zero_of_half_lt_re` (also `UpperTheory.FinalTheorems.everyCharacter`, `allChi`) |
+| 717,242 | `UpperTheory.FinalTheorems.everyCharacter_of_row` |
+| 620,463 | `UpperTheory.LiteratureTheorems.every_character_of_literature_of_vWin` |
+| 389,850 | `UpperTheory.Lit.every_character_of_theta_integrals_local_matching` |
+| 318,708 | `UpperTheory.Lit.nonempty_hyps_definite_side_of_closed_bound` |
+| 110,729 | `GlobalTheory.Fc.S0.StageU.hypotheses_nonempty_of_unramified_exponents_alt` |
+
+The most balanced nodes, i.e. the ones whose project closure most exceeds their largest child's (`lcas balance`, exact over all 726,012 hand-written project nodes), are:
+- `GlobalTheory.Fc.S0.StageU.hypotheses_nonempty_of_unramified_exponents_alt`: closure 504,533, largest child 268,275;
+- `UpperTheory.LiteratureTheorems.every_character_of_literature_of_vWin`: closure 778,189, largest child 567,894.
+
+Run times at this scale:
+
+| step | time |
+|---|---:|
+| `lcas scan` (1.47M declarations, fragments, self-check every 200 theorems) | 61 min |
+| `lcas report` | 13 s |
+| `lcas classify` | 2 s |
+| `lcas dom` | 9 s |
+| `lcas balance` (every closure, exact; 5.6 GB index) | 38 s |
+| `lcas-viz` start, then the flow at the root / a split | 10 s, then 0.5 s / 3–14 ms |
+
+What isn't established yet for this edition:
+- **Its bridges are not kernel-checked.** Checking them in con-ron would need about 50 GB of memory. Equal statements here rest on the canonicalisation, which the readable edition's 24,927 checked bridges validate. The scan's self-check also re-hashed 4,903 random binder permutations with no mismatch.
+- **The two editions are not matched to each other.** They were built with different Lean versions (4.33.1 and 4.35.0), so the same Mathlib lemma hashes differently in each. Nothing here says which part of the original corresponds to which part of the readable edition.
+- **Project and library are told apart by rules, not by a prefix.** 51,103 declarations had no other evidence and were decided by their dependencies.
+
 ## Usage
 
 Prebuilt binaries of `lcas` and `lcas-viz` for Linux (x86_64), macOS (arm64) and Windows (x86_64) are attached to each [release](https://github.com/ruoso/lean-proof-anatomy/releases). The viewer runs everywhere. Running `lcas scan` on Windows isn't recommended: its scratch columns rely on sparse files, which NTFS doesn't create by default, so the scan would allocate tens of gigabytes on disk.
@@ -210,8 +275,8 @@ The viewer reads `OUTDIR` directly; see [lcas-viz/README.md](lcas-viz/README.md)
 ## Caveats
 
 - **Matches are exact, up to the stated abstractions.** Statements that are equal only after unfolding a definition, rewriting, or changing `≤` to `<` + `=` are not found. Near pairs are the only approximate signal.
-- **Ties and the greedy component order only cause missed matches,** never false ones, and every reported match is kernel-checked through a bridge.
-- **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …), and **"project" by namespace prefix** or by an explicit `--library` list.
+- **Ties and the greedy component order only cause missed matches,** never false ones. In the readable edition, every reported match is kernel-checked through a bridge.
+- **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …), and **"project" by namespace prefix** or by an explicit `--library` list (made by `lcas classify` for the original).
 - **Fragments see the elaborated term.** A `have` that a tactic elaborated differently, or one inlined by the elaborator, can't be found.
 - **Redundancy isn't always a defect.** A without-loss-of-generality case lemma and its general form are both meant to be there.
 
