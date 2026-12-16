@@ -1,8 +1,9 @@
 # Reading a machine-written Lean proof with code-analysis tools
 
-This repository applies large-scale code-analysis techniques to the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude. It works on two editions of that proof:
-- the human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)): 216,571 declarations including Mathlib, of which 20,131 are hand-written project theorems;
-- the original export, as the machine wrote it: 1,468,418 declarations, of which 680,197 are hand-written project theorems ([below](#what-it-finds-in-the-original-machine-written-proof)).
+This repository applies large-scale code-analysis techniques to the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude. It works on three versions of that proof:
+- the human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean) at `72fead1`, 25 November 2026): 216,571 declarations including Mathlib, of which 20,131 are hand-written project theorems;
+- its community-maintained continuation, [leanprover-community/riemann-hypothesis](https://github.com/leanprover-community/riemann-hypothesis) `main` at `77e12824` (16 December 2026), whose history starts at `72fead1`: 254,226 declarations, of which 21,578 are hand-written project theorems ([below](#what-changed-on-the-community-main));
+- the original export, as the machine wrote it (`40e56bab`, the head of that repository's `original` branch): 1,468,418 declarations, of which 680,197 are hand-written project theorems ([below](#what-it-finds-in-the-original-machine-written-proof)).
 
 The proof is too large to read front to back, so we ask the questions a refactoring tool would ask about a codebase:
 
@@ -18,6 +19,8 @@ Two tools answer them:
 |---|---|
 | [`lcas`](lcas) | A command-line analyser (and library) for `lean4export` dumps. It holds the canonicalisation and duplicate detection described below, and the dependency graph, dominator, fan-out and balance analyses. |
 | [`lcas-viz`](lcas-viz) | A desktop viewer for the dependency-graph side: split, dominator overview, flow (Sankey) and balance ranking. See [its README](lcas-viz/README.md) for screenshots. |
+
+**Nothing in either tool is specific to this proof.** They read any `lean4export` NDJSON export, the format Lean's own `leanexport` writes, so they work on any Lean 4 development: Mathlib itself, or any project built on it. The only project-specific input is which declarations count as the project's: a name prefix (`--project New.`), a list (`--library`), or `lcas classify` when there is no common prefix. The graph views also start from a root theorem, which defaults to `riemannHypothesis` and is set with `--root`.
 
 This README is about the first question: how declarations are canonicalised so that duplication can be found **by content rather than by name**.
 
@@ -99,7 +102,11 @@ On the readable edition:
 - con-ron **accepted all 24,927 bridges**: 216,571 + 24,927 = 241,498 declarations;
 - it **rejected the control** with `application type mismatch` at `LcasBridge.bad_b4`.
 
-So every equality and subsumption `lcas` reports is a kernel-checked theorem, not a heuristic.
+On the community `main` (`77e12824`):
+- con-ron **accepted all 28,950 bridges** (28,513 equal statements, 437 subsumptions): 254,226 + 28,950 = 283,176 declarations, in 2 minutes 22 seconds on 12 threads;
+- it **rejected the control** with `application type mismatch` at `LcasBridge.bad_b0`.
+
+So every equality and subsumption `lcas` reports on these two versions is a kernel-checked theorem, not a heuristic.
 
 ## What it finds in the readable proof
 
@@ -157,6 +164,46 @@ Its other names are listed as duplicates. A node counts as project code if its r
 | closure index on disk (dense matrix) | 476 MB (4.5 GB) | 5.6 GB (161 GB) |
 
 Dominator analysis on this graph doesn't credit a lemma as "needed" when an identical lemma elsewhere would do.
+
+## What changed on the community `main`
+
+[leanprover-community/riemann-hypothesis](https://github.com/leanprover-community/riemann-hypothesis) is cleaning up the readable edition; its `main` starts at `72fead1`. No export of it is published, so we made one at `77e12824` (16 December 2026): its build cache gives every module prebuilt (`lake exe cache get`), and the toolchain's own exporter writes the five theorems of `Main.lean` with everything they depend on:
+
+```sh
+lake exe cache get
+lake env leanexport Main -- riemannHypothesis riemannZeta_eq_zero_re LFunction_ne_zero_of_half_lt_re \
+  LFunction_eq_zero_re LFunction_eq_zero_re_of_isPrimitive | zstd -T8 -o main.ndjson.zst
+```
+
+The cache takes 15 GB. Our export took 11 minutes, most of it spent compressing at a high level; scanning it took 68 s. From `lcas report --project New.` on both:
+
+| | `72fead1` (25 Nov) | `main` `77e12824` (16 Dec) |
+|---|---:|---:|
+| declarations (project and libraries) | 216,571 | 254,226 |
+| hand-written project theorems | 20,131 | 21,578 |
+| … sharing a statement with another one | 26 | **2** |
+| … restating a library theorem | 2 | **13** |
+| hand-written clauses that are special cases of another | 35 | 49 |
+| near pairs between hand-written clauses | 478 | 534 |
+| `have`/`let` claims in hand-written proofs | 38,167 | 32,061 |
+| … provable directly by an existing written lemma | 555 | **65** |
+| … proved inline in 2+ declarations, with no lemma | 797 (45 in 5+) | 694 (25 in 5+) |
+
+What this says:
+
+- **The cleanup removed nearly all duplicated theorems** (26 to 2) **and most inline claims an existing lemma already proves** (555 to 65). The remaining pair is `New.Parameters.ne_zero_of_prime_coprime` and the private `New.OddPart.ne_zero_of_coprime` (`Lib/Cyclotomic/Kolyvagin/ReciprocityComponentBounds`).
+- **Repeated inline claims changed least** (797 to 694). They are most of what is left to report.
+- **New dependencies brought new overlaps.** `main` now uses [Tau Ceti](https://github.com/TauCetiProject/TauCeti) and a newer Mathlib, which state some of the project's own lemmas:
+  - `New.LeFibreMeasure.congr`/`map`/`trans` and `TauCeti.IsLeFiberMeasure.congr`/`map`/`trans`;
+  - `New.piPrimeValuation_of_ne`/`_pos`/`_self` and `TauCeti.ComplexMultiplication.piPrimeValuation_*`;
+  - `New.conjTranspose_signMatrix`, `New.signMatrix_mul_self`, `New.Fock.signMatrix_eq_posProj_sub` and their `TauCeti.Fock` counterparts;
+  - `New.exists_eq_smul_haar` and `MeasureTheory.Measure.exists_eq_smul_of_isMulRightInvariant`;
+  - `New.measurePreserving_smul_prod` and `MeasureTheory.measurePreserving_smul_prod_withDensity`.
+
+  The other two are intended: `New.grh` is `Main.lean`'s `LFunction_ne_zero_of_half_lt_re`, and `New.instIsPrecompleteOfFinite_lib` stands in for `IsPrecomplete.of_finite`.
+- **The structure is the same.** The dominator spine runs `LFunction_ne_zero_of_half_lt_re` → `eventually_primeRemainder_…` → `primeRemainder_le` → `star_inequality` → `integral_forms_long` → … in both. On `main` one lemma is renamed (`…_le_rpow` to `…_le_mul_rpow`) and one step is inserted (`integral_forms_long_with_completion_cost`). The [viewer's README](lcas-viz/README.md) walks through `main`'s structure with screenshots.
+
+"Project" here means names under `New.`, as in the readable edition. A few project namespaces under `src/Lib` lie outside it (`Space`, `CMLattice`, `Grading`, …), so both columns count them as library.
 
 ## What it finds in the original machine-written proof
 
@@ -218,7 +265,7 @@ Run times at this scale:
 
 What isn't established yet for this edition:
 - **Its bridges are not kernel-checked.** Checking them in con-ron would need about 50 GB of memory. Equal statements here rest on the canonicalisation, which the readable edition's 24,927 checked bridges validate. The scan's self-check also re-hashed 4,903 random binder permutations with no mismatch.
-- **The two editions are not matched to each other.** They were built with different Lean versions (4.33.1 and 4.35.0), so the same Mathlib lemma hashes differently in each. Nothing here says which part of the original corresponds to which part of the readable edition.
+- **The versions are not matched to each other.** They were built with different Lean versions (4.33.1 for the original, 4.35.0 for the readable edition, 4.37.0-rc1 for `main`), so the same Mathlib lemma hashes differently in each. Nothing here says which part of the original corresponds to which part of the readable edition.
 - **Project and library are told apart by rules, not by a prefix.** 51,103 declarations had no other evidence and were decided by their dependencies.
 
 ## Usage
@@ -275,7 +322,7 @@ The viewer reads `OUTDIR` directly; see [lcas-viz/README.md](lcas-viz/README.md)
 ## Caveats
 
 - **Matches are exact, up to the stated abstractions.** Statements that are equal only after unfolding a definition, rewriting, or changing `≤` to `<` + `=` are not found. Near pairs are the only approximate signal.
-- **Ties and the greedy component order only cause missed matches,** never false ones. In the readable edition, every reported match is kernel-checked through a bridge.
+- **Ties and the greedy component order only cause missed matches,** never false ones. In the readable edition and on `main`, every reported match is kernel-checked through a bridge.
 - **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …), and **"project" by namespace prefix** or by an explicit `--library` list (made by `lcas classify` for the original).
 - **Fragments see the elaborated term.** A `have` that a tactic elaborated differently, or one inlined by the elaborator, can't be found.
 - **Redundancy isn't always a defect.** A without-loss-of-generality case lemma and its general form are both meant to be there.
