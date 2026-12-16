@@ -1,11 +1,13 @@
-# Reading a machine-written Lean proof with code-analysis tools
+# Code-analysis tools for large Lean 4 codebases
 
-This repository applies large-scale code-analysis techniques to the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude. It works on three versions of that proof:
+This repository applies the code-analysis techniques used on large legacy codebases to Lean 4 developments. The tools read any `lean4export` NDJSON export, the format Lean's own `leanexport` writes, so they work on any Lean 4 development: Mathlib itself, or any project built on it. The only project-specific input is which declarations count as the project's: a name prefix (`--project New.`), a list (`--library`), or `lcas classify` when there is no common prefix. The graph views also start from a root theorem, set with `--root`.
+
+They are demonstrated on the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude, in three versions:
 - the human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean) at `72fead1`, 25 November 2026): 216,571 declarations including Mathlib, of which 20,131 are hand-written project theorems;
 - its community-maintained continuation, [leanprover-community/riemann-hypothesis](https://github.com/leanprover-community/riemann-hypothesis) `main` at `77e12824` (16 December 2026), whose history starts at `72fead1`: 254,226 declarations, of which 21,578 are hand-written project theorems ([below](#what-changed-on-the-community-main));
 - the original export, as the machine wrote it (`40e56bab`, the head of that repository's `original` branch): 1,468,418 declarations, of which 680,197 are hand-written project theorems ([below](#what-it-finds-in-the-original-machine-written-proof)).
 
-The proof is too large to read front to back, so we ask the questions a refactoring tool would ask about a codebase:
+A proof of that size is too large to read front to back, so we ask the questions a refactoring tool would ask about a codebase:
 
 1. **What is duplicated?**
    - Which statements are proved more than once under different names?
@@ -19,8 +21,6 @@ Two tools answer them:
 |---|---|
 | [`lcas`](lcas) | A command-line analyser (and library) for `lean4export` dumps. It holds the canonicalisation and duplicate detection described below, and the dependency graph, dominator, fan-out and balance analyses. |
 | [`lcas-viz`](lcas-viz) | A desktop viewer for the dependency-graph side: split, dominator overview, flow (Sankey) and balance ranking. See [its README](lcas-viz/README.md) for screenshots. |
-
-**Nothing in either tool is specific to this proof.** They read any `lean4export` NDJSON export, the format Lean's own `leanexport` writes, so they work on any Lean 4 development: Mathlib itself, or any project built on it. The only project-specific input is which declarations count as the project's: a name prefix (`--project New.`), a list (`--library`), or `lcas classify` when there is no common prefix. The graph views also start from a root theorem, which defaults to `riemannHypothesis` and is set with `--root`.
 
 This README is about the first question: how declarations are canonicalised so that duplication can be found **by content rather than by name**.
 
