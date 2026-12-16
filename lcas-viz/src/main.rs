@@ -5,6 +5,7 @@
 //! OUTDIR is an `lcas scan` output directory (decls.tsv, edges.bin).
 
 mod model;
+mod script;
 mod source;
 
 use eframe::egui;
@@ -75,14 +76,14 @@ fn num(x: u64) -> String {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum View {
+pub(crate) enum View {
     Split,
     Overview,
     Flow,
     Ranking,
 }
 
-struct App {
+pub(crate) struct App {
     m: Model,
     w: FanoutWorker,
     src: Option<Sources>,
@@ -103,6 +104,9 @@ struct App {
     collapse_pct: f32,
     flow_cols: usize,
     flow_max: usize,
+    open_overlap: Option<bool>,
+    busy: bool,
+    script: Option<script::Runner>,
 }
 
 impl App {
@@ -130,6 +134,21 @@ impl App {
         false
     }
 
+    fn run_search(&mut self) {
+        let q = self.search.to_lowercase();
+        self.search_hits.clear();
+        if q.len() >= 2 {
+            let mut hits: Vec<(bool, usize, u32)> = Vec::new();
+            for (i, d) in self.m.decls.iter().enumerate() {
+                if self.m.group[i] == i as u32 && d.name.to_lowercase().contains(&q) {
+                    hits.push((!self.m.is_proj[i], d.name.len(), i as u32));
+                }
+            }
+            hits.sort_unstable();
+            self.search_hits = hits.into_iter().take(40).map(|h| h.2).collect();
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.back.is_empty(), egui::Button::new("◀")).on_hover_text("Back").clicked() {
@@ -154,18 +173,7 @@ impl App {
             ui.separator();
             let r = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("search declarations").desired_width(280.0));
             if r.changed() {
-                let q = self.search.to_lowercase();
-                self.search_hits.clear();
-                if q.len() >= 2 {
-                    let mut hits: Vec<(bool, usize, u32)> = Vec::new();
-                    for (i, d) in self.m.decls.iter().enumerate() {
-                        if self.m.group[i] == i as u32 && d.name.to_lowercase().contains(&q) {
-                            hits.push((!self.m.is_proj[i], d.name.len(), i as u32));
-                        }
-                    }
-                    hits.sort_unstable();
-                    self.search_hits = hits.into_iter().take(40).map(|h| h.2).collect();
-                }
+                self.run_search();
             }
         });
         if !self.search_hits.is_empty() {
@@ -294,6 +302,7 @@ impl App {
         let v = self.cur;
         let proj = self.proj;
         let Some(f) = self.w.get(v) else {
+            self.busy = true;
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("computing the split…");
@@ -341,7 +350,7 @@ impl App {
             ui.label(egui::RichText::new(format!("{} more children reach no {} declarations", zero, if proj { "project" } else { "" })).small().weak());
         }
 
-        egui::CollapsingHeader::new("Sharing and overlap").default_open(false).show(ui, |ui| {
+        egui::CollapsingHeader::new("Sharing and overlap").default_open(false).open(self.open_overlap.take()).show(ui, |ui| {
             ui.label("Declarations by how many children reach them:");
             ui.horizontal_wrapped(|ui| {
                 for (m, w) in &hist {
@@ -614,6 +623,7 @@ impl App {
         let key = (self.flow_focus, (self.theta_pct * 10.0).round() as u32, (self.collapse_pct * 10.0).round() as u32, self.flow_cols, proj, self.flow_max);
         let ready = self.w.part(key).is_some();
         if !ready {
+            self.busy = true;
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("computing the flow…");
@@ -851,7 +861,20 @@ fn swatch(ui: &mut egui::Ui, c: Color32, label: &str) {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(r) = self.script.as_mut() {
+            raw.events.extend(r.take_events());
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.script.is_some() {
+            let busy = std::mem::take(&mut self.busy);
+            let ctx = ui.ctx().clone();
+            let mut r = self.script.take().unwrap();
+            r.step(self, &ctx, busy);
+            self.script = Some(r);
+        }
         let pal = Palette::new(ui.visuals().dark_mode);
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::right("detail").resizable(true).default_size(420.0).show(ui, |ui| self.detail(ui));
@@ -865,7 +888,9 @@ impl eframe::App for App {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: lcas-viz OUTDIR [--project PREFIX]... [--root NAME] [--src LEAN_SRC_DIR]");
+    eprintln!("usage: lcas-viz OUTDIR [--project PREFIX]... [--root NAME] [--src LEAN_SRC_DIR] [--dump-flow]");
+    eprintln!("                [--shots DIR (--script 'CMD; CMD...' | --script-file FILE)]");
+    eprintln!("{}", script::HELP);
     std::process::exit(2)
 }
 
@@ -874,12 +899,16 @@ fn main() -> eframe::Result {
     let dir = PathBuf::from(args.next().unwrap_or_else(|| usage()));
     let (mut prefixes, mut root, mut src) = (Vec::new(), "riemannHypothesis".to_string(), None);
     let mut dump = false;
+    let (mut shots_dir, mut script_src): (Option<PathBuf>, Option<String>) = (None, None);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--project" => prefixes.push(args.next().unwrap_or_else(|| usage())),
             "--root" => root = args.next().unwrap_or_else(|| usage()),
             "--src" => src = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--dump-flow" => dump = true,
+            "--shots" => shots_dir = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
+            "--script" => script_src = Some(args.next().unwrap_or_else(|| usage())),
+            "--script-file" => script_src = Some(std::fs::read_to_string(args.next().unwrap_or_else(|| usage())).expect("script file")),
             _ => usage(),
         }
     }
@@ -920,6 +949,17 @@ fn main() -> eframe::Result {
         s
     });
     let root_id = m.root;
+    let shots = match (shots_dir, script_src) {
+        (Some(d), Some(sc)) => {
+            std::fs::create_dir_all(&d).expect("shots dir");
+            Some((d, sc))
+        }
+        (None, None) => None,
+        _ => {
+            eprintln!("--shots and --script go together");
+            usage()
+        }
+    };
     let app = App {
         m,
         w,
@@ -941,6 +981,9 @@ fn main() -> eframe::Result {
         collapse_pct: 75.0,
         flow_cols: 6,
         flow_max: 80,
+        open_overlap: None,
+        busy: false,
+        script: shots.map(|(dir, cmds)| script::Runner::new(dir, cmds)),
     };
     let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("lcas-viz"), ..Default::default() };
     eframe::run_native(

@@ -1761,6 +1761,7 @@ dependencies = [
  "eframe",
  "egui_extras",
  "lcas",
+ "png",
  "rustc-hash 2.1.5",
 ]
 
