@@ -57,7 +57,7 @@ impl Folders {
     }
 
     pub fn build(m: &Model, src: Option<&Sources>) -> Folders {
-        let n = m.decls.len();
+        let n = m.nodes.n;
         let mut dirs = vec![Dir { name: String::new(), path: String::new(), children: Vec::new(), depth: 0, count: 0, light: Color32::GRAY, dark: Color32::GRAY }];
         let mut index: FxHashMap<(u32, String), u32> = FxHashMap::default();
         let mut of = vec![NO_DIR; n];
@@ -66,7 +66,9 @@ impl Folders {
                 if !m.is_proj[i] {
                     continue;
                 }
-                let Some(l) = src.find(&m.decls[i].name) else { continue };
+                // The shown name first, then the node's other names.
+                let v = i as u32;
+                let Some(l) = std::iter::once(m.name(v)).chain(m.names(v)).find_map(|s| src.find(s)) else { continue };
                 let p = &src.files[l.file as usize];
                 let rel = p.strip_prefix(&src.root).unwrap_or(p);
                 let mut cur = 0u32;
@@ -86,14 +88,8 @@ impl Folders {
                 of[i] = cur;
             }
         }
-        // Auxiliaries the index misses: their owner's folder; then the most
+        // Nodes the index misses (generated helpers, mostly): the most
         // common folder among direct users (users come later in export order).
-        for i in 0..n {
-            let g = m.group[i] as usize;
-            if of[i] == NO_DIR && m.is_proj[i] && g != i {
-                of[i] = of[g];
-            }
-        }
         for i in (0..n).rev() {
             if of[i] != NO_DIR || !m.is_proj[i] {
                 continue;

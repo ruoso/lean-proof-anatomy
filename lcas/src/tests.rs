@@ -692,12 +692,18 @@ fn library_file_overrides_prefixes() {
 
 // ---------------------------------------------------------------- graph
 
-mod graph_levels {
+mod content_nodes {
     use crate::dom::NONE;
-    use crate::graph::{analyse, classes, DeclRow, Level};
+    use crate::graph::{analyse, DeclRow};
+    use crate::nodes::{Labels, Nodes};
 
-    fn rows(spec: &[(&str, Option<&str>)]) -> Vec<DeclRow> {
-        spec.iter().map(|(n, k)| DeclRow { name: n.to_string(), kind: String::new(), key: k.map(|s| s.to_string()) }).collect()
+    /// Rows in export order: (name, key). Keys starting with 's' are
+    /// theorem statements, anything else definition contents.
+    fn rows(spec: &[(&str, &str)]) -> Vec<DeclRow> {
+        let h = |k: &str| k.bytes().fold(7u128, |a, b| a.wrapping_mul(131).wrapping_add(b as u128));
+        spec.iter()
+            .map(|(n, k)| DeclRow { name: n.to_string(), kind: if k.starts_with('s') { "thm" } else { "def" }.into(), key: (k.starts_with('s'), h(k)) })
+            .collect()
     }
     fn idx(d: &[DeclRow], n: &str) -> u32 {
         d.iter().position(|r| r.name == n).unwrap() as u32
@@ -705,74 +711,165 @@ mod graph_levels {
     fn e(d: &[DeclRow], pairs: &[(&str, &str)]) -> Vec<(u32, u32)> {
         pairs.iter().map(|(a, b)| (idx(d, a), idx(d, b))).collect()
     }
-    fn idom_name(d: &[DeclRow], level: Level, edges: &[(u32, u32)], of: &str) -> String {
-        let a = analyse(d, edges, level, idx(d, "root"));
-        let v = a.cls[idx(d, of) as usize];
-        let p = a.tree.idom[v as usize];
+    fn node(d: &[DeclRow], g: &Nodes, n: &str) -> u32 {
+        g.of_decl[idx(d, n) as usize]
+    }
+    fn idom_of(d: &[DeclRow], g: &Nodes, of: &str) -> u32 {
+        let a = analyse(g.n, &g.edges, node(d, g, "root"));
+        let p = a.tree.idom[node(d, g, of) as usize];
         assert!(p != NONE);
-        // name of some member of p
-        let m = (0..d.len()).find(|&i| a.cls[i] == p).unwrap();
-        d[m].name.clone()
+        p
     }
 
-    /// root uses u1 and u2; u1 needs A, u2 needs A2, a copy of A (same
-    /// statement); both copies use lemma L. By name, L belongs to nobody but
-    /// the root; with statements merged, L is A's private support.
+    #[test]
+    fn same_content_is_one_node_whatever_the_name() {
+        let d = rows(&[("A", "sA"), ("A2", "sA"), ("f", "cF"), ("f2", "cF"), ("g", "cG"), ("root", "sR")]);
+        let g = Nodes::build(&d, &[]);
+        assert_eq!(g.n, 4);
+        assert_eq!(node(&d, &g, "A"), node(&d, &g, "A2"));
+        assert_eq!(node(&d, &g, "f"), node(&d, &g, "f2"));
+        assert_eq!(g.members(node(&d, &g, "A")), &[0, 1], "members in export order, representative first");
+        assert_eq!(g.rep[node(&d, &g, "f") as usize], idx(&d, "f"));
+    }
+
+    #[test]
+    fn a_theorem_and_a_definition_never_merge() {
+        // Same hash value, but one is a statement and the other a content.
+        let mut d = rows(&[("t", "sX"), ("c", "cY")]);
+        d[1].key.1 = d[0].key.1;
+        assert_eq!(Nodes::build(&d, &[]).n, 2);
+    }
+
+    /// The shape found in the original proof: copy 1 of P proves Q, and Q
+    /// proves copy 2 of P. Merging by name-level edges gives P -> Q -> P;
+    /// with the representative's edges only, P is copy 1 and has no edge to Q.
+    #[test]
+    fn copies_proved_from_each_other_do_not_make_a_cycle() {
+        let d = rows(&[("P1", "sP"), ("Q", "sQ"), ("P2", "sP"), ("root", "sR")]);
+        let g = Nodes::build(&d, &e(&d, &[("Q", "P1"), ("P2", "Q"), ("root", "P2")]));
+        let (p, q, r) = (node(&d, &g, "P1"), node(&d, &g, "Q"), node(&d, &g, "root"));
+        assert_eq!(g.edges, vec![(q, p), (r, p)]);
+    }
+
+    #[test]
+    fn only_the_representatives_proof_counts() {
+        // P2 restates P1 with a different proof (via Y); Y is not needed.
+        let d = rows(&[("X", "sX"), ("Y", "sY"), ("P1", "sP"), ("P2", "sP"), ("root", "sR")]);
+        let g = Nodes::build(&d, &e(&d, &[("P1", "X"), ("P2", "Y"), ("root", "P2")]));
+        let a = analyse(g.n, &g.edges, node(&d, &g, "root"));
+        assert!(a.tree.subtree[node(&d, &g, "X") as usize] > 0);
+        assert_eq!(a.tree.subtree[node(&d, &g, "Y") as usize], 0, "Y only served a redundant proof");
+    }
+
+    /// root uses u1 and u2; u1 needs A, u2 needs A2, a copy of A; A uses L.
+    /// As content, there is one A, and L is its private support.
     #[test]
     fn duplicates_give_ownership_back() {
-        let d = rows(&[("L", Some("sL")), ("A", Some("sA")), ("A2", Some("sA")), ("u1", Some("s1")), ("u2", Some("s2")), ("root", Some("sR"))]);
-        let g = e(&d, &[("root", "u1"), ("root", "u2"), ("u1", "A"), ("u2", "A2"), ("A", "L"), ("A2", "L")]);
-        assert_eq!(idom_name(&d, Level::Name, &g, "L"), "root");
-        assert_eq!(idom_name(&d, Level::Fold, &g, "L"), "root");
-        assert_eq!(idom_name(&d, Level::Stmt, &g, "L"), "A");
-        let a = analyse(&d, &g, Level::Stmt, idx(&d, "root"));
-        assert_eq!(a.dominated[a.cls[idx(&d, "A") as usize] as usize], 3, "A, A2 and L");
+        let d = rows(&[("L", "sL"), ("A", "sA"), ("A2", "sA"), ("u1", "s1"), ("u2", "s2"), ("root", "sR")]);
+        let g = Nodes::build(&d, &e(&d, &[("root", "u1"), ("root", "u2"), ("u1", "A"), ("u2", "A2"), ("A", "L"), ("A2", "L")]));
+        assert_eq!(idom_of(&d, &g, "L"), node(&d, &g, "A"));
+        let a = analyse(g.n, &g.edges, node(&d, &g, "root"));
+        assert_eq!(a.tree.subtree[node(&d, &g, "A") as usize], 2, "A (both names) and L");
     }
 
-    /// A wrapper with the same statement as what it wraps adds a spine step by
-    /// name and none by statement.
+    /// A wrapper restating what it wraps is the same node: no spine steps.
     #[test]
     fn wrapper_chains_collapse() {
-        let d = rows(&[("core", Some("sC")), ("core_alt", Some("sC")), ("core_alt_alt", Some("sC")), ("root", Some("sR"))]);
-        let g = e(&d, &[("root", "core_alt_alt"), ("core_alt_alt", "core_alt"), ("core_alt", "core")]);
-        let depth = |level| {
-            let a = analyse(&d, &g, level, idx(&d, "root"));
-            a.tree.depth[a.cls[idx(&d, "core") as usize] as usize]
-        };
-        assert_eq!(depth(Level::Name), 3);
-        assert_eq!(depth(Level::Stmt), 1);
+        let d = rows(&[("core", "sC"), ("core_alt", "sC"), ("core_alt_alt", "sC"), ("root", "sR")]);
+        let g = Nodes::build(&d, &e(&d, &[("root", "core_alt_alt"), ("core_alt_alt", "core_alt"), ("core_alt", "core")]));
+        assert_eq!(g.n, 2);
+        let a = analyse(g.n, &g.edges, node(&d, &g, "root"));
+        assert_eq!(a.tree.depth[node(&d, &g, "core") as usize], 1);
     }
 
-    /// A merged copy that avoids a lemma removes that lemma's dominance: the
-    /// proof could have gone around it.
+    /// A copy used directly by the root makes the statement reachable
+    /// without M: M no longer dominates it.
     #[test]
     fn merging_can_remove_unnecessary_dominators() {
-        let d = rows(&[("X", Some("sX")), ("B", Some("sB")), ("B2", Some("sB")), ("M", Some("sM")), ("root", Some("sR"))]);
-        // root -> M -> B -> X ; B2 (same statement as B) proves X directly
-        // and is only used elsewhere: root -> B2 -> X.
-        let g = e(&d, &[("root", "M"), ("M", "B"), ("B", "X"), ("root", "B2"), ("B2", "X")]);
-        assert_eq!(idom_name(&d, Level::Name, &g, "B"), "M");
-        let s = idom_name(&d, Level::Stmt, &g, "B");
-        assert_eq!(s, "root", "B's statement is reachable without M");
+        let d = rows(&[("X", "sX"), ("B", "sB"), ("B2", "sB"), ("M", "sM"), ("root", "sR")]);
+        let g = Nodes::build(&d, &e(&d, &[("root", "M"), ("M", "B"), ("B", "X"), ("root", "B2"), ("B2", "X")]));
+        assert_eq!(idom_of(&d, &g, "B"), node(&d, &g, "root"));
+    }
+
+    /// Generated helpers are content like anything else: two definitions'
+    /// `_proof_1` with the same statement are one node, used by both.
+    #[test]
+    fn generated_helpers_are_shared_content() {
+        let d = rows(&[("foo._proof_1", "sP"), ("foo", "cF"), ("bar._proof_1", "sP"), ("bar", "cB")]);
+        let g = Nodes::build(&d, &e(&d, &[("foo", "foo._proof_1"), ("bar", "bar._proof_1")]));
+        let p = node(&d, &g, "foo._proof_1");
+        assert_eq!(p, node(&d, &g, "bar._proof_1"));
+        assert_eq!(g.edges, vec![(node(&d, &g, "foo"), p), (node(&d, &g, "bar"), p)]);
     }
 
     #[test]
-    fn generated_declarations_fold_into_their_owner() {
-        let d = rows(&[("L", Some("sL")), ("foo._proof_1", Some("sP")), ("foo", Some("sF")), ("bar._proof_1", Some("sP")), ("bar", Some("sB")), ("root", Some("sR"))]);
-        let (cls, n) = classes(&d, Level::Fold);
-        assert_eq!(cls[idx(&d, "foo._proof_1") as usize], cls[idx(&d, "foo") as usize]);
-        assert_eq!(n, 4);
-        // Generated declarations do not merge by statement, so foo and bar
-        // stay apart even though their _proof_1 statements are equal.
-        let (cls, _) = classes(&d, Level::Stmt);
-        assert_ne!(cls[idx(&d, "foo") as usize], cls[idx(&d, "bar") as usize]);
+    fn labels_prefer_a_written_name_and_follow_the_representative() {
+        let d = rows(&[("Lib.foo._simp_1", "sF"), ("Lib.foo", "sF"), ("Proj.foo'", "sF"), ("Proj.g._proof_1", "sG")]);
+        let g = Nodes::build(&d, &[]);
+        let l = Labels::new(&g, &d, |n| n.starts_with("Proj."));
+        let f = node(&d, &g, "Lib.foo") as usize;
+        assert_eq!(d[l.name[f] as usize].name, "Lib.foo", "first hand-written member");
+        assert!(!l.project[f], "a project restatement of a library fact is the library fact");
+        let p = node(&d, &g, "Proj.g._proof_1") as usize;
+        assert!(l.project[p] && !l.written[p]);
+        // The upstream name wins even when the project's copy came first.
+        let d = rows(&[("Proj.rhOfAll", "sR"), ("Proj.rh._proof_1", "sR"), ("riemannHypothesis", "sR")]);
+        let g = Nodes::build(&d, &[]);
+        let l = Labels::new(&g, &d, |n| n.starts_with("Proj."));
+        assert_eq!(d[l.name[0] as usize].name, "riemannHypothesis");
+        assert!(l.project[0], "the proof used is the project's");
     }
 
+    /// Random graphs with random duplicate keys: the node graph is acyclic,
+    /// every edge goes to an earlier node, members partition the
+    /// declarations, and node edges are exactly the representatives' edges.
     #[test]
-    fn non_mergeable_kinds_stay_apart() {
-        let d = rows(&[("I1", None), ("I2", None), ("root", Some("sR"))]);
-        let (_, n) = classes(&d, Level::Stmt);
-        assert_eq!(n, 3);
+    fn random_graphs_give_acyclic_content_graphs() {
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for _ in 0..40 {
+            let n = 30 + rnd(60) as usize;
+            let keys = 5 + rnd(n as u64) as usize;
+            let d: Vec<DeclRow> = (0..n)
+                .map(|i| {
+                    let k = rnd(keys as u64);
+                    DeclRow { name: format!("d{}", i), kind: String::new(), key: (k % 2 == 0, k as u128) }
+                })
+                .collect();
+            let mut ed = Vec::new();
+            for s in 1..n as u32 {
+                for _ in 0..rnd(4) {
+                    ed.push((s, rnd(s as u64) as u32));
+                }
+            }
+            let g = Nodes::build(&d, &ed);
+            assert!(g.edges.iter().all(|&(a, b)| a > b));
+            let mut seen = vec![false; n];
+            for v in 0..g.n as u32 {
+                let m = g.members(v);
+                assert_eq!(m[0], g.rep[v as usize]);
+                for &i in m {
+                    assert!(!seen[i as usize]);
+                    seen[i as usize] = true;
+                    assert_eq!(d[i as usize].key, d[m[0] as usize].key);
+                }
+            }
+            assert!(seen.iter().all(|&x| x));
+            let mut want: Vec<(u32, u32)> = ed
+                .iter()
+                .filter(|&&(s, _)| g.rep[g.of_decl[s as usize] as usize] == s)
+                .map(|&(s, t)| (g.of_decl[s as usize], g.of_decl[t as usize]))
+                .filter(|(a, b)| a != b)
+                .collect();
+            want.sort_unstable();
+            want.dedup();
+            assert_eq!(g.edges, want);
+        }
     }
 }
 
@@ -898,17 +995,6 @@ mod fanout {
             }
         }
     }
-}
-
-#[test]
-fn late_equation_lemmas_do_not_fold_into_cycles() {
-    use crate::graph::{classes, DeclRow, Level};
-    // f; g uses f; f.eq_1 is generated later, when g's proof unfolds f, and
-    // mentions g's helper. Folding it into f would give f -> g -> f.
-    let d: Vec<DeclRow> = ["f", "g", "f.eq_1"].iter().map(|n| DeclRow { name: n.to_string(), kind: String::new(), key: None }).collect();
-    let (cls, n) = classes(&d, Level::Fold);
-    assert_eq!(n, 3);
-    assert_ne!(cls[2], cls[0]);
 }
 
 #[test]

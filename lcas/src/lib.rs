@@ -8,6 +8,7 @@ pub mod dom;
 pub mod fanout;
 pub mod graph;
 pub mod hash;
+pub mod nodes;
 pub mod parse;
 pub mod permute;
 pub mod report;

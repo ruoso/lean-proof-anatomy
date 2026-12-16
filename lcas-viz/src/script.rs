@@ -164,12 +164,10 @@ impl Runner {
 }
 
 fn find(app: &App, name: &str) -> u32 {
-    let want = [name.to_string(), format!("New.{name}")];
     app.m
-        .decls
-        .iter()
-        .position(|d| want.iter().any(|w| d.name == *w || lcas::report::unprivate(&d.name) == w))
-        .unwrap_or_else(|| panic!("no declaration named {name}")) as u32
+        .node_named(name)
+        .or_else(|| app.m.node_named(&format!("New.{name}")))
+        .unwrap_or_else(|| panic!("no declaration named {name}"))
 }
 
 pub fn save_png(path: &std::path::Path, w: usize, h: usize, rgba: &[u8]) {

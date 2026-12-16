@@ -9,11 +9,13 @@
 - which lemmas are the real forks;
 - how the code's folders map onto that structure.
 
-It was built to study the machine-generated Lean proof of the Riemann Hypothesis (Levent Alpöge with Claude) in its human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)). That proof is 216,571 declarations including Mathlib, of which 25,754 are hand-written project declarations. Nothing in the viewer is specific to that proof.
+Everything is counted in **nodes**. A node is one piece of content: a theorem's canonical statement, or a definition's content, however many names it was declared under. Names are only labels (see [the technique](#1-the-content-graph)).
+
+It was built to study the machine-generated Lean proof of the Riemann Hypothesis (Levent Alpöge with Claude) in its human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)). That proof is 216,571 declarations including Mathlib. They are 189,547 distinct nodes, of which 39,015 are project code and 25,727 have a hand-written project name. Nothing in the viewer is specific to that proof.
 
 ![The flow view at the root of the proof](docs/img/flow.png)
 
-*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (31,885), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared declaration such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 3 users.*
+*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (25,316 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 3 users.*
 
 The docs that come with the proof give its logical skeleton: Theorems A, B, C, then `star_inequality`, then `grh`. This tool adds what the docs can't state:
 - **sizes**;
@@ -21,9 +23,9 @@ The docs that come with the proof give its logical skeleton: Theorems A, B, C, t
 - **where the forks are**.
 
 For example:
-- **The lower bound (Theorem C) is most of the proof.** Under `star_inequality`, `integral_forms_long` brings 22,737 project declarations that nothing else needs. Theorem B brings 783 and Theorem A 91. Everything else is shared.
-- **The two halves of the lower bound meet at one lemma,** `exists_hasSmallRatios_heightLe_liftDeterminant_div`. It is the most balanced declaration in the proof: its two children bring 15,829 (Congruences) and 9,846 (OneLift) declarations of their own.
-- **A, B and C share about 20,000 declarations through a definition.** `Data.normalizedPoincare` is defined through `projectedPoincare` and `scaledInclusion` from `seesawConst := (seesaw_identity …).choose` (`New/Reduction/ShortAndEnough.lean`), which pulls the whole seesaw proof into the definition.
+- **The lower bound (Theorem C) is most of the proof.** Under `star_inequality`, `integral_forms_long` brings 17,765 project nodes that nothing else needs. Theorem B brings 560 and Theorem A 75. Everything else is shared.
+- **The two halves of the lower bound meet at one lemma,** `exists_hasSmallRatios_heightLe_liftDeterminant_div`. It is the most balanced node in the proof: its two children bring 12,628 (Congruences) and 7,722 (OneLift) nodes of their own.
+- **A, B and C share about 16,500 nodes through a definition.** `Data.normalizedPoincare` is defined through `projectedPoincare` and `scaledInclusion` from `seesawConst := (seesaw_identity …).choose` (`New/Reduction/ShortAndEnough.lean`), which pulls the whole seesaw proof into the definition.
 
 ## Views
 
@@ -31,27 +33,27 @@ For example:
 
 ![Split view of star_inequality](docs/img/split.png)
 
-The Split view shows a declaration's direct dependencies, its **children**, one bar each. Each bar has two parts:
+The Split view shows a node's direct dependencies, its **children**, one bar each. Each bar has two parts:
 - **exclusive** (dark): what is reachable only through this child;
 - **shared** (light): what other children also reach.
 
 The numbers read *exclusive / closure*. Clicking a row opens that child's split; right-clicking shows it in the detail panel without moving.
 
 The *Sharing and overlap* section has two parts:
-- a histogram of how many children reach each declaration;
+- a histogram of how many children reach each node;
 - a heat-map of the overlap between the 12 largest children, as a share of the smaller child's closure.
 
 Each row's small colour chip and grey text give its source folder.
 
 ![Split view at the fork](docs/img/split-fork.png)
 
-*The fork: 25,677 of 41,923 declarations are exclusive to one child. The proof genuinely splits in two here, unlike at `star_inequality` above, where most of the closure is shared.*
+*The fork: 20,352 of 33,508 project nodes are exclusive to one child. The proof genuinely splits in two here, unlike at `star_inequality` above, where most of the closure is shared.*
 
 ### Overview: the dominator tree
 
 ![Overview: the dominator tree from the root](docs/img/overview.png)
 
-This is an icicle of the dominator tree. Declaration *d* dominates *x* if every dependency path from the root to *x* passes through *d*. Each block holds what is reachable only through it, and its width is that count. The top of the tree is the proof's spine: `riemannHypothesis → grh → … → star_inequality`. Click a block to focus on it, or double-click to open its split.
+This is an icicle of the dominator tree. Node *d* dominates *x* if every dependency path from the root to *x* passes through *d*. Each block holds what is reachable only through it, and its width is that count. The top of the tree is the proof's spine: `riemannHypothesis → grh → … → star_inequality`. Click a block to focus on it, or double-click to open its split.
 
 ### Flow: the closure as a Sankey diagram
 
@@ -59,7 +61,7 @@ This is an icicle of the dominator tree. Declaration *d* dominates *x* if every 
 
 The Flow view treats the focus as a fresh starting point and lays out everything it depends on, left to right.
 - **Which nodes appear.** A dependency is shown if its project closure is at least a chosen share of its parent's ("Show children from", default 5%).
-- **Shared declarations.** A declaration used by several shown nodes appears **once**, one column after its deepest user, with a band from each user. Bands may skip columns.
+- **Shared nodes.** A node used by several shown nodes appears **once**, one column after its deepest user, with a band from each user. Bands may skip columns.
 - **Chains.** A step where one child carries almost everything (default ≥ 75%) collapses into a `first › (k) › last` chain.
 - **Hovering** a band shows what it carries; hovering a node explains its height. The sliders set the threshold, the collapse level, the columns and the maximum number of nodes.
 
@@ -67,38 +69,46 @@ The Flow view treats the focus as a fresh starting point and lays out everything
 
 ![The balance ranking, filtered to the Congruences folder](docs/img/ranking.png)
 
-The Ranking view lists every hand-written project declaration by **balance**: its project closure minus that of its largest child. A high balance means the declaration needs a lot beyond its biggest part, i.e. it really combines things. A thin wrapper around one lemma scores 0. The filter matches names and folder paths; above it is filtered to `Congruences`, which has 1,685 declarations.
+The Ranking view lists every project node with a hand-written name by **balance**: its project closure minus that of its largest child. A high balance means the node needs a lot beyond its biggest part, i.e. it really combines things. A thin wrapper around one lemma scores 0. The filter matches names and folder paths; above it is filtered to `Congruences`, which has 1,684 such nodes.
 
 ### Everywhere
 
 - **Detail panel:**
   - file and line, docstring and statement, read from the Lean sources;
   - dominator facts and balance;
-  - declarations with the same canonical statement;
+  - the node's other names: every declaration with the same canonical statement or content;
   - direct users.
-- **Search:** by name.
-- **Breadcrumb:** the dominator chain of the current declaration.
+- **Search:** by any of a node's names.
+- **Breadcrumb:** the dominator chain of the current node.
 - **Navigation:** back and forward.
-- **"Project only":** counts only project declarations; switch it off to include Mathlib.
+- **"Project only":** counts only project nodes; switch it off to include Mathlib.
 - **Folder colours:** the source tree coloured as nested hue ranges (see below). Overview and Flow can colour by balance instead.
 
 ## Technique
 
 The viewer reads the output of [`lcas`](../lcas), which turns a Lean export into a dependency graph plus content hashes. The analyses run at startup, about 4 s for this proof, or in a background thread when you navigate.
 
-### 1. The dependency graph
+### 1. The content graph
 
-`lcas scan` streams a `lean4export` NDJSON export, 82 million lines for this proof, in about 3 minutes.
+`lcas scan` streams a `lean4export` NDJSON export, 82 million lines for this proof, in about a minute.
 - It writes one row per declaration (`decls.tsv`).
 - It writes one edge from each declaration to every constant its type or value mentions (`edges.bin`): 9.5 million edges here.
-- The export lists every declaration after its dependencies, so the declaration graph is acyclic, and export order is a topological order. Every algorithm below relies on that.
+- The export lists every declaration after its dependencies.
 
-Lean generates many **auxiliary declarations** (`foo.eq_1`, `foo.match_2`, `foo._proof_3`, …). The viewer attributes each one to its **owner**: the nearest prefix that is a hand-written declaration. This is only done when displaying. All counting runs on the real declaration graph, where an equation lemma created late can't introduce cycles.
+The viewer doesn't work on declarations but on **content nodes** (`lcas::nodes`):
+- a theorem is its canonical statement;
+- anything else is its content hash.
+
+Declarations with the same content are one node. A node's edges are those of its first declaration, so the graph is acyclic and node order is a topological order: 189,547 nodes and 9.1 million edges here. Every algorithm below relies on that order.
+
+Lean's generated declarations (`foo.eq_1`, `foo.match_2`, `foo._proof_3`, …) are nodes like any other. They are not attributed to an owner by name, since Lean shares one helper between several definitions when their contents agree.
+
+Names are only chosen when something is displayed. A node is shown under the first, in export order, of its hand-written library names, then its hand-written project names, then its generated names. The detail panel lists the others. A node counts as project code if its first declaration is.
 
 ### 2. Exclusive and shared parts: one bitmask pass
 
-To split a node *v* among its children, each child group gets one bit. Then one pass over *v*'s closure in topological order ORs every declaration's mask into its dependencies:
-- a declaration whose mask has one bit set is **exclusive** to that child;
+To split a node *v* among its children, each child gets one bit. Then one pass over *v*'s closure in topological order ORs every node's mask into its dependencies:
+- a node whose mask has one bit set is **exclusive** to that child;
 - more than one bit means **shared**.
 
 Masks use as many words as needed, so any number of children works. The same pass gives the sharing histogram, and pairwise intersections give the overlap heat-map. That is one linear pass per node viewed, rather than one closure computation per child.
@@ -109,7 +119,7 @@ The dominator tree, behind the Overview and the detail panel's dominator facts, 
 
 ### 4. Exhaustive balance
 
-Balance needs the project closure of every project declaration and of each of its children. Every hand-written project declaration (25,754 of them) gets a bitset of the project declarations it reaches. They are computed in reverse export order, each one the OR of its dependencies' bitsets. Closures are popcounts, so the whole ranking takes about 3 s.
+Balance needs the project closure of every project node and of each of its children. Every project node gets a bitset of the project nodes it reaches (39,015 bits). They are computed in node order, each one the OR of its dependencies' bitsets. Closures are popcounts, so the whole ranking takes about 3 s.
 
 ### 5. The flow layout: levels first, then bands
 
@@ -117,10 +127,10 @@ The flow diagram is computed in two phases.
 
 1. **Choose what to show, and where.** Starting at the focus, visible nodes are added largest first. A candidate qualifies if its project closure is at least θ of its parent's and at least 0.25% of the focus's, up to a node budget.
    - Two visible nodes are linked when one reaches the other without passing through a third visible node.
-   - A node's column is its longest path from the focus, so a shared declaration lands after its deepest user.
+   - A node's column is its longest path from the focus, so a shared node lands after its deepest user.
    - A node with a single visible child that carries most of it, and has no other visible user, merges into a chain.
    - Nodes beyond the column limit are dropped.
-2. **Compute the bands.** One pass over the closure gives each hidden declaration to its nearest visible ancestors, split equally among them.
+2. **Compute the bands.** One pass over the closure gives each hidden node to its nearest visible ancestors, split equally among them.
    - A visible node's value is its own part plus an equal share of each visible child: V(v) = own(v) + Σ V(c) / users(c).
    - The band v → c carries V(c) / users(c).
    - By induction, every node's inflow equals its value and the focus holds exactly its whole closure. Tests check this on random graphs.
@@ -217,12 +227,12 @@ lcas-viz OUTDIR --project New. --src SRC --shots lcas-viz/docs/img --script-file
 ## Reading the numbers: caveats
 
 - **Three different sizes.**
-  - *Closure* (Split, Ranking) is everything a declaration depends on.
+  - *Closure* (Split, Ranking) is everything a node depends on.
   - *Dominated* (Overview) is what is reachable only through it.
   - A flow node's *height* is its own hidden part plus shares of the nodes it uses, so it equals the closure only for the focus.
   
   Each view states which one it uses, and tooltips repeat it.
-- **Counts include generated auxiliaries.** The 48,912 project declarations under the root include Lean's generated ones. The hand-written count is 25,754.
+- **Counts include generated nodes.** The 39,005 project nodes under the root include Lean's generated ones, which appear as children in their own right (e.g. `Data.denominatorBudget.eq_1`). 25,727 project nodes have a hand-written name.
 - **Definitions carry proofs.** A `def` built with `.choose` from a theorem depends on that theorem's whole proof. It then looks like a large shared definition, as `normalizedPoincare` does.
-- **Source locations come from a text scan** of the Lean files. 23,303 of the 25,754 hand-written declarations were found this way. The rest, mostly generated by macros, take their owner's folder or the most common folder among their users.
+- **Source locations come from a text scan** of the Lean files, which finds 23,303 hand-written declarations. A node is placed by its shown name, then by its other names. The rest, mostly generated, take the most common folder among their users.
 - **Balance is not a reading order.** It points to where the proof combines independent pieces, not to where to start reading.

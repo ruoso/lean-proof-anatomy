@@ -122,13 +122,37 @@ What this says:
 - **The real duplication is inside proofs.** 797 claims are proved inline in several places with no lemma stating them. One of them appears in 38 declarations. These are the extract-a-lemma refactorings.
 - **Real examples.** `New.Floors.IntegralPlace.IsLargeLatticeData.box_eq` (`Spanning/Frames/BesselVector.lean`) and `…boxSet_eq` (`Spanning/Frames/StandardLevel.lean`) both prove `F.boxSet = unitaryLevel integers 1 T.splitGram`, with different proofs, in two files. Their L0 hashes differ, and only L1 matches them. Subsumption also finds intended patterns, e.g. `isBlockRule_iff_isMatch_of_le` is the `card n ≤ card n'` case from which `isBlockRule_iff_isMatch` is proved by symmetry. Not every match is a mistake.
 
-### Using the matches in the dependency graph
+### The content graph: every analysis runs on content, not names
 
-The canonical forms also make the dependency graph more honest. At the `stmt` level, `lcas dom` merges into one node:
-- hand-written theorems with the same canonical statement;
-- hand-written definitions with the same content.
+The dependency analyses (`lcas dom`, `fanout`, `balance` and every view of [`lcas-viz`](lcas-viz)) run on a graph whose nodes are **content**, not declarations:
+- a theorem is its canonical statement (L1);
+- anything else is its content hash (L0).
 
-Every such merge is backed by a bridge or by definitional identity. It merges 216,571 declarations into 148,621 nodes, compared with 149,837 when only generated auxiliaries are folded into their owners. Dominator analysis then no longer credits a lemma for being "needed" when an identical lemma elsewhere would do. [`lcas-viz`](lcas-viz) builds its views on the same graph.
+Declarations with the same content are one node, whatever they are called, and generated helpers (`_proof_1`, `match_2`, `eq_1`) are nodes like any other. A node's dependencies are those of its **representative**, its first declaration in export order. For a definition every copy has the same body. For a theorem one proof is enough; the other copies' proofs are redundant.
+
+The graph is acyclic by construction. The representative's dependencies were exported before it, so each points to a node with an earlier representative. Nodes are numbered in that order, so one pass in node order visits dependencies first.
+
+Grouping by name gets this wrong, in two ways:
+- taking the union of every copy's dependencies creates a cycle when one copy is used by a lemma that another copy is proved from;
+- folding generated helpers into an owner by name breaks when Lean reuses one helper (`foo._proof_1`) for several definitions.
+
+The earlier name-based grouping had 478 cycles in the original export and 287 in the readable edition.
+
+Names come back only for display. A node is shown under the first, in export order, of:
+1. its hand-written library names (the established name of a fact the project restates);
+2. its hand-written project names;
+3. its generated names.
+
+Its other names are listed as duplicates. A node counts as project code if its representative is.
+
+| | readable edition | original |
+|---|---:|---:|
+| declarations | 216,571 | 1,468,418 |
+| content nodes | 189,547 | 1,134,842 |
+| node edges | 9,099,293 | 99,130,705 |
+| `lcas dom` | 0.9 s | 9 s |
+
+Dominator analysis on this graph doesn't credit a lemma as "needed" when an identical lemma elsewhere would do.
 
 ## Usage
 
@@ -155,7 +179,7 @@ lcas report OUTDIR --project New.          # or --library NAMES_FILE
 zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 
 # structure of the dependency graph
-lcas dom OUTDIR --level stmt --root riemannHypothesis
+lcas dom OUTDIR --project New. --root riemannHypothesis
 lcas fanout OUTDIR --project New.
 lcas balance OUTDIR --project New.
 ```

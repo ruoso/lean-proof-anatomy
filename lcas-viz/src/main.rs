@@ -263,7 +263,6 @@ impl App {
     }
 
     fn go(&mut self, v: u32) {
-        let v = self.m.group[v as usize];
         if v != self.cur {
             self.back.push(self.cur);
             self.fwd.clear();
@@ -274,7 +273,7 @@ impl App {
     }
 
     fn name(&self, v: u32) -> &str {
-        &self.m.decls[v as usize].name
+        self.m.name(v)
     }
 
     fn link(&mut self, ui: &mut egui::Ui, v: u32, text: &str) -> bool {
@@ -290,13 +289,16 @@ impl App {
         let q = self.search.to_lowercase();
         self.search_hits.clear();
         if q.len() >= 2 {
+            // Any of a node's names can match; the node is listed once.
             let mut hits: Vec<(bool, usize, u32)> = Vec::new();
             for (i, d) in self.m.decls.iter().enumerate() {
-                if self.m.group[i] == i as u32 && d.name.to_lowercase().contains(&q) {
-                    hits.push((!self.m.is_proj[i], d.name.len(), i as u32));
+                if d.name.to_lowercase().contains(&q) {
+                    let v = self.m.nodes.of_decl[i];
+                    hits.push((!self.m.is_proj[v as usize], self.name(v).len(), v));
                 }
             }
             hits.sort_unstable();
+            hits.dedup_by_key(|h| h.2);
             self.search_hits = hits.into_iter().take(40).map(|h| h.2).collect();
         }
     }
@@ -321,7 +323,7 @@ impl App {
             ui.selectable_value(&mut self.view, View::Flow, "Flow");
             ui.selectable_value(&mut self.view, View::Ranking, "Ranking");
             ui.separator();
-            ui.checkbox(&mut self.proj, "Project only").on_hover_text("Count project declarations only (else all, Mathlib included)");
+            ui.checkbox(&mut self.proj, "Project only").on_hover_text("Count project nodes only (else all, Mathlib included)");
             ui.separator();
             let r = ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("search declarations").desired_width(280.0));
             if r.changed() {
@@ -355,7 +357,7 @@ impl App {
         // Dominator chain of the current node.
         let chain = self.dom_chain(self.cur);
         let r = ui.horizontal_wrapped(|ui| self.crumbs(ui, &chain, Some(self.cur)));
-        r.response.on_hover_text("Dominator chain: every path from the root to this declaration passes through each of these");
+        r.response.on_hover_text("Dominator chain: every path from the root to this node passes through each of these");
         if let Some(c) = r.inner {
             self.go(c);
         }
@@ -363,14 +365,13 @@ impl App {
 
     fn detail(&mut self, ui: &mut egui::Ui) {
         let v = self.selected;
-        let d = &self.m.decls[v as usize];
-        let (name, kind) = (d.name.clone(), d.kind.clone());
+        let (name, kind) = (self.name(v).to_string(), self.m.kind(v).to_string());
         ui.add(egui::Label::new(egui::RichText::new(&name).monospace().strong()).wrap());
-        let mut tags = vec![kind];
+        let mut tags = vec![kind.clone()];
         tags.push(if self.m.is_proj[v as usize] { format!("project · {}", self.folder_name(v)) } else { "library".into() });
-        let aux = self.m.group_size[v as usize].saturating_sub(1);
-        if aux > 0 {
-            tags.push(format!("+{} generated auxiliaries", aux));
+        let also = self.m.nodes.members(v).len() - 1;
+        if also > 0 {
+            tags.push(format!("{} other name{}", also, if also == 1 { "" } else { "s" }));
         }
         ui.label(tags.join(" · "));
         ui.horizontal(|ui| {
@@ -405,8 +406,8 @@ impl App {
                 ui.separator();
             }
             let (dd, dp) = (self.m.dominated[v as usize], self.m.dominated_proj[v as usize]);
-            ui.label(format!("Dominates {} declarations ({} project)", num(dd), num(dp)))
-                .on_hover_text("Declarations reachable from the root only through this one");
+            ui.label(format!("Dominates {} nodes ({} project)", num(dd), num(dp)))
+                .on_hover_text("Nodes reachable from the root only through this one. A node is one statement or definition, under however many names.");
             let p = self.m.idom[v as usize];
             if p != lcas::dom::NONE && v != self.m.root {
                 ui.horizontal(|ui| {
@@ -423,17 +424,22 @@ impl App {
                     num(b.biggest)
                 ));
             }
-            if let Some(same) = self.m.same_stmt.get(&v).cloned() {
+            if self.m.nodes.members(v).len() > 1 {
                 ui.separator();
-                ui.label("Same canonical statement as:");
-                for s in same {
-                    let t = self.name(s).to_string();
-                    self.link(ui, s, &t);
+                let what = if kind == "thm" { "Same canonical statement" } else { "Same content" };
+                ui.label(format!("{} also declared as:", what))
+                    .on_hover_text("Other names of this node. The graph uses the first declaration's dependencies; the rest are duplicates.");
+                let others: Vec<String> = self.m.names(v).filter(|n| *n != name).map(str::to_string).collect();
+                for o in others.iter().take(60) {
+                    ui.add(egui::Label::new(egui::RichText::new(o).monospace().size(12.0)).wrap());
+                }
+                if others.len() > 60 {
+                    ui.label(egui::RichText::new(format!("… and {} more", others.len() - 60)).small().weak());
                 }
             }
             ui.separator();
             let users: Vec<u32> = self.m.pred.neighbours(v).to_vec();
-            ui.label(format!("Used directly by {} declaration{}", users.len(), if users.len() == 1 { "" } else { "s" }));
+            ui.label(format!("Used directly by {} node{}", users.len(), if users.len() == 1 { "" } else { "s" }));
             for u in users.into_iter().take(60) {
                 let t = short(self.name(u)).to_string();
                 self.link(ui, u, &t);
@@ -470,7 +476,7 @@ impl App {
 
         ui.heading(short(self.name(v)));
         ui.label(format!(
-            "{} declarations below ({}), {} children; {} exclusive to one child, {} shared by several. Balance: {}.",
+            "{} nodes below ({}), {} children; {} exclusive to one child, {} shared by several. Balance: {}.",
             num(total),
             if proj { "project" } else { "all" },
             kids.len(),
@@ -479,7 +485,7 @@ impl App {
             num(total.saturating_sub(biggest)),
         ));
         if own > 1 {
-            ui.label(egui::RichText::new(format!("Own part: {} declarations (with its generated auxiliaries)", num(own))).small());
+            ui.label(egui::RichText::new(format!("Own part: {} node{}", num(own), if own == 1 { "" } else { "s" })).small());
         }
         ui.horizontal(|ui| {
             ui.label("Sort by");
@@ -490,11 +496,11 @@ impl App {
             swatch(ui, pal.shared, "shared with siblings");
         });
         if zero > 0 {
-            ui.label(egui::RichText::new(format!("{} more children reach no {} declarations", zero, if proj { "project" } else { "" })).small().weak());
+            ui.label(egui::RichText::new(format!("{} more children reach no {} nodes", zero, if proj { "project" } else { "" })).small().weak());
         }
 
         egui::CollapsingHeader::new("Sharing and overlap").default_open(false).open(self.open_overlap.take()).show(ui, |ui| {
-            ui.label("Declarations by how many children reach them:");
+            ui.label("Nodes by how many children reach them:");
             ui.horizontal_wrapped(|ui| {
                 for (m, w) in &hist {
                     ui.label(format!("{}: {}", m, num(*w)));
@@ -517,7 +523,7 @@ impl App {
                 let label_w = (rect.width() * 0.42).min(520.0);
                 let text_col = ui.visuals().text_color();
                 let weak = ui.visuals().weak_text_color();
-                let name = short(&self.m.decls[c as usize].name);
+                let name = short(self.m.name(c));
                 // folder chip, number, name, folder tag
                 p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.center().y - 6.0), Vec2::new(6.0, 12.0)), CornerRadius::same(1), self.folder_colour(pal, c));
                 let tag = self.folder_name(c).to_string();
@@ -551,7 +557,7 @@ impl App {
                     FontId::monospace(12.0),
                     text_col,
                 );
-                let full = self.m.decls[c as usize].name.clone();
+                let full = self.m.name(c).to_string();
                 let fname = self.folder_name(c).to_string();
                 let resp = resp.on_hover_ui(|ui| {
                     ui.strong(full);
@@ -682,10 +688,10 @@ impl App {
         }
         ui.add(
             egui::Label::new(egui::RichText::new(if self.by_folder {
-                "Dominator tree: each block holds what is reachable from the root only through it. Width: declarations dominated (not the whole \
+                "Dominator tree: each block holds what is reachable from the root only through it. Width: nodes dominated (not the whole \
                  closure: shared dependencies sit higher up). Click to focus, right-click to select, double-click for its split."
             } else {
-                "Dominator tree: each block holds what is reachable from the root only through it. Width: declarations dominated (not the whole \
+                "Dominator tree: each block holds what is reachable from the root only through it. Width: nodes dominated (not the whole \
                  closure). Colour: balance (darker = more evenly split). Click to focus, right-click to select, double-click for its split."
             }).size(12.0))
             .wrap(),
@@ -766,7 +772,7 @@ impl App {
             egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("ov_tip"), egui::PopupAnchor::Pointer).show(|ui| {
                 ui.strong(name);
                 ui.label(format!("folder: {}", fname));
-                ui.label(format!("dominates {} declarations ({} project)", num(dd), num(dp)));
+                ui.label(format!("dominates {} nodes ({} project)", num(dd), num(dp)));
                 if let Some((b, t)) = bal {
                     ui.label(format!("balance {} of project closure {}", num(b), num(t)));
                 }
@@ -810,7 +816,7 @@ impl App {
         ui.add(egui::Label::new(
             egui::RichText::new(
                 "A fresh traversal from the focus. Shown: dependencies whose project closure is at least the threshold share of their parent's, largest \
-                 first. A declaration used by several shown nodes appears once, after its deepest user, with a band from each (bands may skip columns); \
+                 first. A node used by several shown nodes appears once, after its deepest user, with a band from each (bands may skip columns); \
                  each user carries an equal share of it. A node's height is its own hidden dependencies plus those shares. Steps with one dominant child \
                  collapse (first › … › last). Click: refocus · double-click: split view · right-click: details. Hover a band for what it carries.",
             )
@@ -1008,7 +1014,7 @@ impl App {
             let (sn, dn) = (first(&src), first(&dst));
             egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("band_tip"), egui::PopupAnchor::Pointer).show(|ui| {
                 ui.label(format!("{}  →  {}", sn, dn));
-                ui.label(format!("carries {} declarations ({})", num(carried.round() as u64), if proj { "project" } else { "all" }));
+                ui.label(format!("carries {} nodes ({})", num(carried.round() as u64), if proj { "project" } else { "all" }));
                 if dst.users > 1 {
                     ui.label(format!("{} is used by {} shown nodes; each carries an equal share of its {}", dn, dst.users, num(val(dst.value).round() as u64)));
                 }
@@ -1040,7 +1046,7 @@ impl App {
                 for l in &lines {
                     ui.label(l);
                 }
-                ui.label(format!("{} declarations ({})", num(val(n.value).round() as u64), if proj { "project" } else { "all" }));
+                ui.label(format!("{} nodes ({})", num(val(n.value).round() as u64), if proj { "project" } else { "all" }));
             });
             let (clicked, dbl, right) = ui.input(|inp| {
                 (
@@ -1071,12 +1077,12 @@ impl App {
                     .ranking
                     .iter()
                     .copied()
-                    .filter(|&v| q.is_empty() || self.m.decls[v as usize].name.to_lowercase().contains(&q) || self.folder_name(v).to_lowercase().contains(&q))
+                    .filter(|&v| q.is_empty() || self.m.names(v).any(|n| n.to_lowercase().contains(&q)) || self.folder_name(v).to_lowercase().contains(&q))
                     .collect();
             }
-            ui.label(format!("{} of {} project declarations", self.rank_rows.len(), self.m.ranking.len()));
+            ui.label(format!("{} of {} project nodes", self.rank_rows.len(), self.m.ranking.len()));
         });
-        ui.label(egui::RichText::new("Balance = project closure minus the largest child's: how much a declaration needs beyond its biggest part. Exact, over every hand-written project declaration.").small());
+        ui.label(egui::RichText::new("Balance = project closure minus the largest child's: how much a node needs beyond its biggest part. Exact, over every hand-written project node.").small());
         let rows = self.rank_rows.clone();
         let mut go = None;
         egui_extras::TableBuilder::new(ui)
@@ -1089,7 +1095,7 @@ impl App {
             .column(egui_extras::Column::exact(190.0).clip(true))
             .column(egui_extras::Column::remainder().at_least(200.0).clip(true))
             .header(20.0, |mut h| {
-                for t in ["balance", "closure", "biggest", "kids", "folder", "declaration  ←  biggest child"] {
+                for t in ["balance", "closure", "biggest", "kids", "folder", "node  ←  biggest child"] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -1115,8 +1121,8 @@ impl App {
                         });
                     });
                     row.col(|ui| {
-                        let big = if b.biggest_group == u32::MAX { "-".to_string() } else { short(&self.m.decls[b.biggest_group as usize].name).to_string() };
-                        ui.label(format!("{}  ←  {}", short(&self.m.decls[v as usize].name), big));
+                        let big = if b.biggest_group == u32::MAX { "-".to_string() } else { short(self.name(b.biggest_group)).to_string() };
+                        ui.label(format!("{}  ←  {}", short(self.name(v)), big));
                     });
                     if row.response().clicked() {
                         go = Some(v);
@@ -1210,8 +1216,8 @@ fn main() -> eframe::Result {
         for (i, n) in part.nodes.iter().enumerate() {
             let lcas::fanout::PartKind::Branch(ch) = &n.kind;
             let what = {
-                let a = short(&m.decls[ch[0] as usize].name);
-                let b = short(&m.decls[*ch.last().unwrap() as usize].name);
+                let a = short(m.name(ch[0]));
+                let b = short(m.name(*ch.last().unwrap()));
                 if ch.len() == 1 { a.to_string() } else { format!("{} › …({}) › {}", a, ch.len() - 2, b) }
             };
             let inn: f64 = part.bands.iter().filter(|b| b.1 == i).map(|b| b.3).sum();

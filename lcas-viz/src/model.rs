@@ -1,37 +1,61 @@
 //! Everything the viewer shows, loaded from an `lcas scan` output directory.
-//! Declarations are indexed by their row in `decls.tsv` (export order, so
-//! every edge goes from a higher index to a lower one).
+//!
+//! Every index is a content node (see `lcas::nodes`): a theorem's canonical
+//! statement or another declaration's content, whatever it is called.
+//! Node ids follow export order, so every edge goes from a higher id to a
+//! lower one. Names only come in for display, through the methods below.
 
 use lcas::dom::{Csr, NONE};
 use lcas::fanout::{balances, Balance, Dag, Fanout, PartKind, PartParams, Partition};
-use lcas::graph::{analyse, load, node_edges, owner, DeclRow, Level};
-use lcas::report::{is_generated, is_project};
+use lcas::graph::{analyse, dominated_weight, load, DeclRow};
+use lcas::nodes::{Labels, Nodes};
+use lcas::report::{is_project, unprivate};
 use rustc_hash::FxHashMap;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 pub struct Model {
     pub decls: Vec<DeclRow>,
+    pub nodes: Nodes,
+    pub labels: Labels,
+    /// Project code, per node.
     pub is_proj: Vec<bool>,
-    /// Display owner of each declaration (itself unless a generated
-    /// auxiliary of a declared owner).
-    pub group: Vec<u32>,
-    /// Number of declarations shown as each owner.
-    pub group_size: Vec<u32>,
-    /// Direct dependents, as owners, deduplicated.
+    /// Direct dependents of each node.
     pub pred: Csr,
     pub root: u32,
-    /// Dominator tree (name level).
+    /// Dominator tree from the root.
     pub idom: Vec<u32>,
     pub dom_children: Vec<Vec<u32>>,
+    /// Nodes dominated (itself included), all and project.
     pub dominated: Vec<u64>,
     pub dominated_proj: Vec<u64>,
-    /// Balance of every hand-written project declaration, by index.
+    /// Balance of every hand-written project node.
     pub balance: FxHashMap<u32, Balance>,
-    /// Ranking: indices into `balance`, best first.
+    /// Ranking: keys of `balance`, best first.
     pub ranking: Vec<u32>,
-    /// Hand-written theorems with the same canonical statement.
-    pub same_stmt: FxHashMap<u32, Vec<u32>>,
+    by_name: FxHashMap<String, u32>,
+}
+
+impl Model {
+    /// The name a node is shown as.
+    pub fn name(&self, v: u32) -> &str {
+        &self.decls[self.labels.name[v as usize] as usize].name
+    }
+
+    pub fn kind(&self, v: u32) -> &str {
+        &self.decls[self.labels.name[v as usize] as usize].kind
+    }
+
+    /// Every name the node's content was declared under, in export order.
+    pub fn names(&self, v: u32) -> impl Iterator<Item = &str> {
+        self.nodes.members(v).iter().map(|&i| self.decls[i as usize].name.as_str())
+    }
+
+    /// The node declared under `name` (also matching without the
+    /// `_private` prefix).
+    pub fn node_named(&self, name: &str) -> Option<u32> {
+        self.by_name.get(name).copied()
+    }
 }
 
 /// A partition request: focus and (theta, collapse) in tenths of a percent,
@@ -82,7 +106,7 @@ impl FanoutWorker {
         self.cache.get(&v)
     }
 
-    /// The flow partition for `k` (node ids are declaration indices).
+    /// The flow partition for `k`.
     pub fn part(&mut self, k: PartKey) -> Option<&Partition> {
         self.drain();
         if !self.parts.contains_key(&k) && self.parts_pending.insert(k) {
@@ -105,37 +129,29 @@ fn say(t0: std::time::Instant, what: &str) {
 pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: impl Fn() + Send + 'static) -> (Model, FanoutWorker) {
     let t0 = std::time::Instant::now();
     let (decls, edges) = load(dir);
-    let n = decls.len();
-    say(t0, &format!("{} declarations, {} edges", n, edges.len()));
-    let is_proj: Vec<bool> = decls.iter().map(|d| is_project(&d.name, prefixes)).collect();
-    let by_name: FxHashMap<String, u32> = decls.iter().enumerate().map(|(i, d)| (d.name.clone(), i as u32)).collect();
-    let group: Vec<u32> = {
-        let by: FxHashMap<&str, u32> = decls.iter().enumerate().map(|(i, d)| (d.name.as_str(), i as u32)).collect();
-        decls
-            .iter()
-            .enumerate()
-            .map(|(i, d)| if is_generated(&d.name) { owner(&d.name, &by).unwrap_or(i as u32) } else { i as u32 })
-            .collect()
-    };
-    let mut group_size = vec![0u32; n];
-    for &g in &group {
-        group_size[g as usize] += 1;
+    let nodes = Nodes::build(&decls, &edges);
+    drop(edges);
+    let n = nodes.n;
+    say(t0, &format!("{} declarations -> {} content nodes, {} edges", decls.len(), n, nodes.edges.len()));
+    let labels = Labels::new(&nodes, &decls, |s| is_project(s, prefixes));
+    let is_proj = labels.project.clone();
+    let mut by_name: FxHashMap<String, u32> = FxHashMap::default();
+    for (i, d) in decls.iter().enumerate() {
+        let v = nodes.of_decl[i];
+        by_name.insert(d.name.clone(), v);
+        let u = unprivate(&d.name);
+        if u != d.name {
+            by_name.entry(u.to_string()).or_insert(v);
+        }
     }
     let root = *by_name.get(root_name).unwrap_or_else(|| panic!("root {} not declared", root_name));
-
-    let ident: Vec<u32> = (0..n as u32).collect();
-    let e = node_edges(&ident, &edges);
-    drop(edges);
-    // Dependents, as owners.
     let pred = {
-        let mut r: Vec<(u32, u32)> = e.iter().map(|&(s, d)| (d, group[s as usize])).filter(|(d, s)| group[*d as usize] != *s).collect();
-        r.sort_unstable();
-        r.dedup();
+        let r: Vec<(u32, u32)> = nodes.edges.iter().map(|&(s, d)| (d, s)).collect();
         Csr::from_edges(n, &r)
     };
     say(t0, "dependents");
 
-    let a = analyse(&decls, &e, Level::Name, root);
+    let a = analyse(n, &nodes.edges, root);
     let mut dom_children = vec![Vec::new(); n];
     for v in 0..n as u32 {
         let p = a.tree.idom[v as usize];
@@ -143,25 +159,16 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
             dom_children[p as usize].push(v);
         }
     }
-    let mut dominated_proj = vec![0u64; n];
-    {
-        let mut order: Vec<u32> = (0..n as u32).filter(|&v| a.tree.subtree[v as usize] > 0).collect();
-        order.sort_unstable_by_key(|&v| std::cmp::Reverse(a.tree.depth[v as usize]));
-        for &v in &order {
-            dominated_proj[v as usize] += is_proj[v as usize] as u64;
-            let p = a.tree.idom[v as usize];
-            if p != NONE && v != a.root {
-                dominated_proj[p as usize] += dominated_proj[v as usize];
-            }
-        }
-    }
+    let dominated = dominated_weight(&a, &vec![1u64; n]);
+    let dominated_proj = dominated_weight(&a, &is_proj.iter().map(|&p| p as u64).collect::<Vec<_>>());
     for c in dom_children.iter_mut() {
-        c.sort_unstable_by_key(|&v| std::cmp::Reverse((dominated_proj[v as usize], a.dominated[v as usize])));
+        c.sort_unstable_by_key(|&v| std::cmp::Reverse((dominated_proj[v as usize], dominated[v as usize])));
     }
     say(t0, "dominator tree");
 
-    let want: Vec<bool> = (0..n).map(|i| is_proj[i] && group[i] == i as u32).collect();
-    let bl = balances(n, &e, &is_proj, &group, &want);
+    let group: Vec<u32> = (0..n as u32).collect();
+    let want: Vec<bool> = (0..n).map(|v| is_proj[v] && labels.written[v]).collect();
+    let bl = balances(n, &nodes.edges, &is_proj, &group, &want);
     let mut ranking: Vec<u32> = bl.iter().map(|b| b.node).collect();
     let balance: FxHashMap<u32, Balance> = bl.into_iter().map(|b| (b.node, b)).collect();
     ranking.sort_by_key(|v| {
@@ -170,38 +177,17 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
     });
     say(t0, "balances");
 
-    let mut same: FxHashMap<&str, Vec<u32>> = FxHashMap::default();
-    for (i, d) in decls.iter().enumerate() {
-        if d.kind == "thm" && !is_generated(&d.name) {
-            if let Some(k) = &d.key {
-                same.entry(k.as_str()).or_default().push(i as u32);
-            }
-        }
-    }
-    let mut same_stmt = FxHashMap::default();
-    for v in same.values().filter(|v| v.len() > 1) {
-        for &i in v {
-            same_stmt.insert(i, v.iter().copied().filter(|&j| j != i).collect());
-        }
-    }
-
-    // The fan-out worker owns the component graph (name level: acyclic,
-    // so one component per declaration).
+    // The fan-out worker owns the component graph: the content graph is
+    // acyclic, so one component per node.
     let wa = vec![1u64; n];
     let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
-    let (dag, comp) = Dag::new(n, &e, wa, wp);
-    assert_eq!(dag.n, n, "the name-level graph has a cycle");
+    let (dag, comp) = Dag::new(n, &nodes.edges, wa, wp);
+    assert_eq!(dag.n, n, "the content graph is acyclic");
     let mut node_of = vec![0u32; n];
     for (v, &c) in comp.iter().enumerate() {
         node_of[c as usize] = v as u32;
     }
-    let cgroup: Vec<u32> = {
-        let mut g = vec![0u32; n];
-        for v in 0..n {
-            g[comp[v] as usize] = comp[group[v] as usize];
-        }
-        g
-    };
+    let cgroup: Vec<u32> = (0..n as u32).collect();
     // Sizes for choosing what the flow shows: exact project closures.
     let sizes: Vec<f64> = {
         let mut v = vec![0f64; n];
@@ -218,7 +204,7 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
             let res = match req {
                 Req::Fanout(v) => {
                     let mut f = dag.fanout(comp[v as usize], &cgroup, 12);
-                    // Back to declaration indices.
+                    // Back to node ids.
                     for c in f.children.iter_mut() {
                         c.node = node_of[c.node as usize];
                     }
@@ -245,20 +231,6 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
     });
     say(t0, "ready");
 
-    let model = Model {
-        decls,
-        is_proj,
-        group,
-        group_size,
-        pred,
-        root,
-        idom: a.tree.idom,
-        dom_children,
-        dominated: a.dominated,
-        dominated_proj,
-        balance,
-        ranking,
-        same_stmt,
-    };
+    let model = Model { decls, nodes, labels, is_proj, pred, root, idom: a.tree.idom, dom_children, dominated, dominated_proj, balance, ranking, by_name };
     (model, FanoutWorker { tx, rx, cache: FxHashMap::default(), pending: Default::default(), parts: FxHashMap::default(), parts_pending: Default::default() })
 }

@@ -14,10 +14,10 @@
 //! gives for free (a component is finished after everything it reaches).
 
 use crate::dom::Csr;
-use crate::graph::{classes, load, node_edges, owner, rep_names, Level};
-use crate::report::is_generated;
-use rustc_hash::FxHashMap;
+use crate::graph::load;
+use crate::nodes::{Labels, Nodes};
 use crate::report::is_project;
+use rustc_hash::FxHashMap;
 use serde_json::json;
 use std::collections::BinaryHeap;
 use std::io::Write;
@@ -273,7 +273,6 @@ pub struct Fanout {
 }
 
 pub struct Opts {
-    pub level: Level,
     pub root: String,
     pub prefixes: Vec<String>,
     pub max_nodes: usize,
@@ -285,67 +284,24 @@ pub struct Opts {
 pub fn run(dir: &Path, o: &Opts) {
     let t0 = std::time::Instant::now();
     let (decls, edges) = load(dir);
-    let (cls, n) = classes(&decls, o.level);
-    let e = node_edges(&cls, &edges);
-    let names = rep_names(&decls, &cls, n);
-    let (mut wa, mut wp) = (vec![0u64; n], vec![0u64; n]);
-    for (i, d) in decls.iter().enumerate() {
-        wa[cls[i] as usize] += 1;
-        if is_project(&d.name, &o.prefixes) {
-            wp[cls[i] as usize] += 1;
-        }
+    let nodes = Nodes::build(&decls, &edges);
+    let labels = Labels::new(&nodes, &decls, |n| is_project(n, &o.prefixes));
+    let n = nodes.n;
+    let wa = vec![1u64; n];
+    let wp: Vec<u64> = labels.project.iter().map(|&p| p as u64).collect();
+    let (mut dag, comp) = Dag::new(n, &nodes.edges, wa, wp);
+    assert_eq!(dag.n, n, "the content graph is acyclic");
+    let mut cname = vec![String::new(); n];
+    for v in 0..n {
+        cname[comp[v] as usize] = decls[labels.name[v] as usize].name.clone();
     }
-    let (mut dag, comp) = Dag::new(n, &e, wa, wp);
-    // Component names: the heaviest-project member node's name.
-    let mut cname: Vec<(u64, String)> = vec![(0, String::new()); dag.n];
-    {
-        let mut nw = vec![(0u64, 0u64); n];
-        for (i, d) in decls.iter().enumerate() {
-            nw[cls[i] as usize].0 += 1;
-            nw[cls[i] as usize].1 += is_project(&d.name, &o.prefixes) as u64;
-        }
-        for v in 0..n {
-            let c = comp[v] as usize;
-            let score = nw[v].1 * 1_000_000 + nw[v].0;
-            if cname[c].1.is_empty() || score > cname[c].0 {
-                cname[c] = (score, names[v].clone());
-            }
-        }
-    }
-    // Display grouping: a generated auxiliary is shown as its owner.
-    let mut group: Vec<u32> = (0..dag.n as u32).collect();
-    {
-        let by_name: FxHashMap<&str, u32> = decls.iter().enumerate().map(|(i, d)| (d.name.as_str(), i as u32)).collect();
-        for (i, d) in decls.iter().enumerate() {
-            if is_generated(&d.name) {
-                if let Some(ow) = owner(&d.name, &by_name) {
-                    group[comp[cls[i] as usize] as usize] = comp[cls[ow as usize] as usize];
-                }
-            }
-        }
-    }
-    let mut group_size = vec![0u64; dag.n];
-    for c in 0..dag.n {
-        group_size[group[c] as usize] += dag.w_all[c];
-    }
+    let group: Vec<u32> = (0..n as u32).collect();
     let Some(root_decl) = decls.iter().position(|d| d.name == o.root) else {
         eprintln!("root {} not declared", o.root);
         std::process::exit(1)
     };
-    let root = comp[cls[root_decl] as usize];
-    eprintln!("{} decls, {} nodes, {} components, {} edges ({:.1?})", decls.len(), n, dag.n, e.len(), t0.elapsed());
-    {
-        let mut sz = vec![0u32; dag.n];
-        for &c in &comp {
-            sz[c as usize] += 1;
-        }
-        let mut big: Vec<(u32, u64, u32)> = (0..dag.n as u32).filter(|&c| sz[c as usize] > 1).map(|c| (sz[c as usize], dag.w_all[c as usize], c)).collect();
-        big.sort_unstable_by(|a, b| b.cmp(a));
-        eprintln!("cycles: {} components with 2+ nodes; largest:", big.len());
-        for (s, w, c) in big.iter().take(5) {
-            eprintln!("  {} nodes, {} decls: {}", s, w, cname[*c as usize].1);
-        }
-    }
+    let root = comp[nodes.of_decl[root_decl] as usize];
+    eprintln!("{} declarations, {} content nodes, {} node edges ({:.1?})", decls.len(), n, nodes.edges.len(), t0.elapsed());
 
     // Expand the largest closures first.
     let mut heap = BinaryHeap::new();
@@ -367,9 +323,8 @@ pub fn run(dir: &Path, o: &Opts) {
         let child_json: Vec<_> = shown
             .iter()
             .map(|c| {
-                json!({"id": c.node, "name": cname[c.node as usize].1, "closure": c.closure, "closure_proj": c.closure_proj,
-                       "exclusive": c.exclusive, "exclusive_proj": c.exclusive_proj,
-                       "own": group_size[c.node as usize]})
+                json!({"id": c.node, "name": cname[c.node as usize], "closure": c.closure, "closure_proj": c.closure_proj,
+                       "exclusive": c.exclusive, "exclusive_proj": c.exclusive_proj})
             })
             .collect();
         for c in shown {
@@ -392,14 +347,14 @@ pub fn run(dir: &Path, o: &Opts) {
         }
         out_nodes.insert(
             v.to_string(),
-            json!({"name": cname[v as usize].1, "total": f.total, "total_proj": f.total_proj, "own": f.own, "own_proj": f.own_proj,
+            json!({"name": cname[v as usize], "total": f.total, "total_proj": f.total_proj, "own": f.own, "own_proj": f.own_proj,
                    "n_children": f.children.len(), "children": child_json, "others": others,
                    "hist": f.hist.iter().enumerate().filter(|(_, h)| h.0 > 0).map(|(i, h)| json!([i, h.0, h.1])).collect::<Vec<_>>(),
                    "pairs": pairs}),
         );
     }
-    let doc = json!({"level": o.level.str(), "root": root, "root_name": o.root, "prefixes": o.prefixes, "nodes": out_nodes});
-    let path = dir.join(format!("fanout_{}.json", o.level.str()));
+    let doc = json!({"root": root, "root_name": o.root, "prefixes": o.prefixes, "nodes": out_nodes});
+    let path = dir.join("fanout.json");
     let mut w = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
     serde_json::to_writer(&mut w, &doc).unwrap();
     w.flush().unwrap();
@@ -549,33 +504,27 @@ pub fn balances(n: usize, edges: &[(u32, u32)], is_proj: &[bool], group: &[u32],
 pub fn run_balance(dir: &Path, prefixes: &[String], top: usize) {
     let t0 = std::time::Instant::now();
     let (decls, edges) = load(dir);
-    let n = decls.len();
-    let is_proj: Vec<bool> = decls.iter().map(|d| is_project(&d.name, prefixes)).collect();
-    let by_name: FxHashMap<&str, u32> = decls.iter().enumerate().map(|(i, d)| (d.name.as_str(), i as u32)).collect();
-    let group: Vec<u32> = decls
-        .iter()
-        .enumerate()
-        .map(|(i, d)| if is_generated(&d.name) { owner(&d.name, &by_name).unwrap_or(i as u32) } else { i as u32 })
-        .collect();
-    let want: Vec<bool> = (0..n).map(|i| is_proj[i] && group[i] == i as u32).collect();
-    let mut e = edges.clone();
-    e.sort_unstable();
-    e.dedup();
-    let mut b = balances(n, &e, &is_proj, &group, &want);
+    let nodes = Nodes::build(&decls, &edges);
+    let labels = Labels::new(&nodes, &decls, |n| is_project(n, prefixes));
+    let n = nodes.n;
+    let group: Vec<u32> = (0..n as u32).collect();
+    let want: Vec<bool> = (0..n).map(|v| labels.project[v] && labels.written[v]).collect();
+    let mut b = balances(n, &nodes.edges, &labels.project, &group, &want);
     eprintln!("{} project nodes ranked ({:.1?})", b.len(), t0.elapsed());
     b.sort_by_key(|x| std::cmp::Reverse((x.total - x.biggest, x.total)));
+    let name = |v: u32| decls[labels.name[v as usize] as usize].name.as_str();
     let path = dir.join("balance.tsv");
     let mut w = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
     writeln!(w, "balance\tclosure\tbiggest\tchildren\tnode\tbiggest_child").unwrap();
     for x in &b {
-        let bg = if x.biggest_group == u32::MAX { "-" } else { decls[x.biggest_group as usize].name.as_str() };
-        writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}", x.total - x.biggest, x.total, x.biggest, x.children, decls[x.node as usize].name, bg).unwrap();
+        let bg = if x.biggest_group == u32::MAX { "-" } else { name(x.biggest_group) };
+        writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}", x.total - x.biggest, x.total, x.biggest, x.children, name(x.node), bg).unwrap();
     }
     w.flush().unwrap();
     println!("{:>7} {:>7} {:>7} {:>5}  node  <- biggest child", "balance", "closure", "biggest", "kids");
     for x in b.iter().take(top) {
-        let bg = if x.biggest_group == u32::MAX { "-" } else { decls[x.biggest_group as usize].name.as_str() };
-        println!("{:>7} {:>7} {:>7} {:>5}  {}  <- {}", x.total - x.biggest, x.total, x.biggest, x.children, decls[x.node as usize].name, bg);
+        let bg = if x.biggest_group == u32::MAX { "-" } else { name(x.biggest_group) };
+        println!("{:>7} {:>7} {:>7} {:>5}  {}  <- {}", x.total - x.biggest, x.total, x.biggest, x.children, name(x.node), bg);
     }
     eprintln!("wrote {}", path.display());
 }

@@ -3,8 +3,8 @@
 //!   zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR [--selftest-every N] [--fragments] [--jobs N]
 //!   lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
-//!   lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...
-//!   lcas fanout OUTDIR [--level L] [--root NAME] [--project PREFIX]... [--max-nodes N] [--min-frac F]
+//!   lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...
+//!   lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--max-nodes N] [--min-frac F]
 //!
 //! `scan` streams a lean4export 3.x NDJSON export, computes L0 content hashes
 //! for every declaration and L1 canonical statements and clauses for every
@@ -26,7 +26,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--level L] [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N]"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N]"
     );
     std::process::exit(2)
 }
@@ -68,7 +68,6 @@ fn main() {
                     usage();
                 }
                 let mut o = fanout::Opts {
-                    level: graph::Level::Name,
                     root: "riemannHypothesis".to_string(),
                     prefixes: Vec::new(),
                     max_nodes: 600,
@@ -80,7 +79,6 @@ fn main() {
                 while let Some(a) = it.next() {
                     let mut val = || it.next().unwrap_or_else(|| usage()).clone();
                     match a.as_str() {
-                        "--level" => o.level = graph::Level::parse(&val()).unwrap_or_else(|| usage()),
                         "--root" => o.root = val(),
                         "--project" => o.prefixes.push(val()),
                         "--library" => {
@@ -99,18 +97,21 @@ fn main() {
                 if args.len() < 3 {
                     usage();
                 }
-                let (mut level, mut root, mut top, mut chains) = (graph::Level::Stmt, "riemannHypothesis".to_string(), 40usize, Vec::new());
+                let (mut root, mut top, mut chains, mut prefixes) = ("riemannHypothesis".to_string(), 40usize, Vec::new(), Vec::new());
                 let mut it = args[3..].iter();
                 while let Some(a) = it.next() {
                     match a.as_str() {
-                        "--level" => level = it.next().and_then(|s| graph::Level::parse(s)).unwrap_or_else(|| usage()),
                         "--root" => root = it.next().unwrap_or_else(|| usage()).clone(),
                         "--top" => top = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
                         "--chain" => chains.push(it.next().unwrap_or_else(|| usage()).clone()),
+                        "--project" => prefixes.push(it.next().unwrap_or_else(|| usage()).clone()),
+                        "--library" => {
+                            report::load_library(&PathBuf::from(it.next().unwrap_or_else(|| usage())));
+                        }
                         _ => usage(),
                     }
                 }
-                graph::run(&PathBuf::from(&args[2]), level, &root, top, &chains)
+                graph::run(&PathBuf::from(&args[2]), &prefixes, &root, top, &chains)
             }
             Some("report") => {
                 let dir = PathBuf::from(args.get(2).unwrap_or_else(|| usage()));
