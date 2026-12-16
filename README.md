@@ -151,7 +151,8 @@ Its other names are listed as duplicates. A node counts as project code if its r
 | content nodes | 189,547 | 1,134,842 |
 | node edges | 9,099,293 | 99,130,705 |
 | `lcas dom` | 0.9 s | 9 s |
-| `lcas balance` (exact closure sizes of every node) | 2.3 s | 30 s |
+| `lcas balance` (every closure, exact: sizes and index) | 2.7 s | 38 s |
+| closure index on disk (dense matrix) | 476 MB (4.5 GB) | 5.6 GB (161 GB) |
 
 Dominator analysis on this graph doesn't credit a lemma as "needed" when an identical lemma elsewhere would do.
 
@@ -196,7 +197,7 @@ lcas balance OUTDIR --project New.
 | `pairs.tsv`, `bridges.tsv`, `bridges.ndjson` | Candidate pairs, bridge status, and the bridge declarations. |
 | `edges.bin` | The dependency graph: one `u32` pair per edge between declaration indices. |
 | `report.txt`, `dom.tsv`, `balance.tsv` | Summaries. |
-| `closure.bin` | Exact closure size (all and project) of every content node, from `lcas balance`; the viewer loads it. |
+| `closure.bin`, `closure.idx/` | Exact closure size (all and project) of every content node, and every closure as a stack of bitmaps, from `lcas balance`; the viewer loads both. |
 
 The viewer reads `OUTDIR` directly; see [lcas-viz/README.md](lcas-viz/README.md).
 

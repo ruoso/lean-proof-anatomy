@@ -385,23 +385,7 @@ pub fn run_balance(dir: &Path, work: &Path, prefixes: &[String], top: usize, cp:
         cp.threads,
         t0.elapsed()
     );
-    let path = dir.join("closure.bin");
-    let counts = match closure::load(&path, n, nodes.edges.len()) {
-        Some(c) => {
-            eprintln!("closure sizes from {}", path.display());
-            c
-        }
-        None => {
-            let c = closure::closure_counts(&succ, &labels.project, work, cp, &|d, b| {
-                if d == b || d % 16 == 0 {
-                    eprintln!("  block {}/{} ({:.1?})", d, b, t0.elapsed());
-                }
-            });
-            closure::save(&path, &c, nodes.edges.len());
-            eprintln!("closure sizes -> {} ({:.1?})", path.display(), t0.elapsed());
-            c
-        }
-    };
+    let (counts, _) = closure::load_or_build(dir, work, &succ, &labels.project, cp, &|s| eprintln!("{} ({:.1?})", s, t0.elapsed()));
     let want: Vec<bool> = (0..n).map(|v| labels.project[v] && labels.written[v]).collect();
     let mut b = closure::balances(&succ, &labels.project, &counts.proj, &want);
     eprintln!("{} project nodes ranked ({:.1?})", b.len(), t0.elapsed());

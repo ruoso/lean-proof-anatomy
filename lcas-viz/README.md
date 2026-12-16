@@ -105,19 +105,19 @@ Lean's generated declarations (`foo.eq_1`, `foo.match_2`, `foo._proof_3`, …) a
 
 Names are only chosen when something is displayed. A node is shown under the first, in export order, of its hand-written library names, then its hand-written project names, then its generated names. The detail panel lists the others. A node counts as project code if its first declaration is.
 
-### 2. Exclusive and shared parts: one bitmask pass
+### 2. Exclusive and shared parts: set algebra on the children's closures
 
-To split a node *v* among its children, each child gets one bit. Then one pass over *v*'s closure in topological order ORs every node's mask into its dependencies:
-- a node whose mask has one bit set is **exclusive** to that child;
-- more than one bit means **shared**.
+Every node's closure is stored exactly in the closure index (see [4](#4-exact-closures-a-stack-of-bitmaps)). Splitting *v* among its children never walks the graph. It reads the children's closures, 64 node ids at a time, and adds them into bit-sliced counters, so every bit gets the number of children that reach it:
+- a node reached by one child is **exclusive** to that child;
+- a node reached by more than one is **shared**.
 
-Masks use as many words as needed, so any number of children works. The same pass gives the sharing histogram, and pairwise intersections give the overlap heat-map. That is one linear pass per node viewed, rather than one closure computation per child.
+The counters give the sharing histogram directly, and ANDs of the 12 largest children give the overlap heat-map. At the root of the original machine-written proof (1.1 million nodes) this takes 3 ms, against 0.6 s for a traversal of the closure. Tests check it against that traversal.
 
 ### 3. Dominators
 
 The dominator tree, behind the Overview and the detail panel's dominator facts, is computed with the semi-NCA algorithm over the whole graph, taking about 0.3 s. A node's dominated count is the size of its subtree. This differs from its closure: what a node shares with others belongs to a common dominator higher up.
 
-### 4. Exhaustive balance from exact closure sizes
+### 4. Exact closures: a stack of bitmaps
 
 The graph is acyclic and a node's own part is the node itself, so what *v*'s children reach together is *v*'s closure without *v*. Balance therefore needs only one number per node, the size of its project closure:
 
@@ -128,7 +128,16 @@ The graph is acyclic and a node's own part is the node itself, so what *v*'s chi
 - Nodes below the block can't reach it, so they are skipped. Nodes that reach nothing in the block get no row. A node outside the block with a single non-empty child shares that child's row.
 - Rows live in a sparse file per thread, mapped into memory. Blocks are independent and run in parallel.
 
-The counts are saved as `closure.bin` in the output directory. `lcas balance` writes it, and the viewer loads it, or computes and saves it on first start. It takes about 2 s for this proof, and 24 s for the original machine-written export (1.1 million nodes, 99 million edges). The flow view uses the same counts to decide which nodes are large enough to show.
+The same pass keeps every closure, in a **closure index** (`closure.idx`). It is a stack of increasingly precise bitmaps over node ids, in memory-mapped files:
+
+1. per node, which regions (blocks of 16,384 ids) it reaches anything in;
+2. per node and region, which sub-regions of 4,096 ids;
+3. per sub-region, which of its 64-bit words are non-empty;
+4. the non-empty words.
+
+A finer level is read only where the coarser one has something. Closures cluster by id: a non-empty word has 39 of its 64 bits set on average. So the index is 476 MB for this proof, and 5.6 GB for the original machine-written export, whose dense matrix would be 161 GB. A node whose closure in a region equals a single child's shares that child's row.
+
+The sizes are saved as `closure.bin` and the index next to it, in the output directory. `lcas balance` writes both, and the viewer loads them, or builds and saves them on first start. Building takes about 3 s for this proof, and 38 s for the original (1.1 million nodes, 99 million edges). The flow view uses the sizes to decide which nodes are large enough to show. The flow itself still walks the graph: it gives a hidden node to every visible node with a path to it that avoids other visible nodes, and paths are not a function of closures.
 
 ### 5. The flow layout: levels first, then bands
 
@@ -196,6 +205,7 @@ lcas-viz/target/release/lcas-viz OUTDIR --project New. --src path/to/lean/src [-
 | option | meaning |
 |---|---|
 | `--project PREFIX` | Name prefix of the project's own declarations (repeatable). Everything else counts as library. |
+| `--library FILE` | Instead of prefixes: a file of library declaration names, one per line. Everything else counts as project. |
 | `--src DIR` | Lean source root. Used for file:line, docstrings, statements and folder colours. |
 | `--root NAME` | The top declaration. The default is `riemannHypothesis`. |
 | `--dump-flow` | Print the root's flow diagram as text, without a window, then exit. |

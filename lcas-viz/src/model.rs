@@ -167,22 +167,13 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
     }
     say(t0, "dominator tree");
 
-    // Exact closure sizes: saved by `lcas balance`, or computed here
-    // (file-backed, in the output directory) and saved for next time.
+    // Exact closure sizes and every closure (the index): saved by
+    // `lcas balance`, or built here (file-backed, in the output directory)
+    // and saved for next time.
     let succ = Csr::from_edges(n, &nodes.edges);
-    let cpath = dir.join("closure.bin");
-    let counts = closure::load(&cpath, n, nodes.edges.len()).unwrap_or_else(|| {
-        let c = closure::closure_counts(&succ, &is_proj, dir, &closure::Params::default(), &|d, b| {
-            if d == b || d % 16 == 0 {
-                say(t0, &format!("closure sizes: block {}/{}", d, b));
-            }
-        });
-        closure::save(&cpath, &c, nodes.edges.len());
-        c
-    });
+    let (counts, index) = closure::load_or_build(dir, dir, &succ, &is_proj, &closure::Params::default(), &|s| say(t0, s));
     let want: Vec<bool> = (0..n).map(|v| is_proj[v] && labels.written[v]).collect();
     let bl = balances(&succ, &is_proj, &counts.proj, &want);
-    drop(succ);
     let mut ranking: Vec<u32> = bl.iter().map(|b| b.node).collect();
     let balance: FxHashMap<u32, Balance> = bl.into_iter().map(|b| (b.node, b)).collect();
     ranking.sort_by_key(|v| {
@@ -210,23 +201,15 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
         }
         v
     };
+    let pmask = closure::proj_mask(&is_proj);
     let (tx, rx_req) = channel::<Req>();
     let (tx_res, rx) = channel::<Res>();
     std::thread::spawn(move || {
         let mut dag = dag;
         while let Ok(req) = rx_req.recv() {
             let res = match req {
-                Req::Fanout(v) => {
-                    let mut f = dag.fanout(comp[v as usize], &cgroup, 12);
-                    // Back to node ids.
-                    for c in f.children.iter_mut() {
-                        c.node = node_of[c.node as usize];
-                    }
-                    for t in f.top.iter_mut() {
-                        *t = node_of[*t as usize];
-                    }
-                    Res::Fanout(v, f)
-                }
+                // The split: set algebra on the children's closures.
+                Req::Fanout(v) => Res::Fanout(v, index.fanout(v, &succ, &pmask, 12)),
                 Req::Part(k) => {
                     let pp = PartParams { theta: k.1 as f64 / 1000.0, collapse: k.2 as f64 / 1000.0, max_cols: k.3, min_abs: 0.0025, max_nodes: k.5, proj: k.4 };
                     let mut p = dag.partition(comp[k.0 as usize], &cgroup, &|g| sizes[g as usize], &pp);

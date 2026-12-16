@@ -1080,7 +1080,7 @@ mod closure_counts {
             let want = brute(n, &succ, &is_proj);
             for (bits, threads) in [(64, 1), (64, 3), (128, 2), (1000, 4), (1 << 16, 1)] {
                 let w = work();
-                let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: bits, threads }, &|_, _| {});
+                let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: bits, threads }, None, &|_, _| {});
                 assert_eq!((&c.all, &c.proj), (&want.0, &want.1), "n {} bits {} threads {}", n, bits, threads);
                 assert!(std::fs::read_dir(&w).unwrap().next().is_none(), "row files are removed");
                 std::fs::remove_dir(&w).unwrap();
@@ -1091,7 +1091,7 @@ mod closure_counts {
     #[test]
     fn empty_graph() {
         let w = work();
-        let c = closure_counts(&Csr::from_edges(0, &[]), &[], &w, &Params::default(), &|_, _| {});
+        let c = closure_counts(&Csr::from_edges(0, &[]), &[], &w, &Params::default(), None, &|_, _| {});
         assert!(c.all.is_empty());
         std::fs::remove_dir_all(&w).ok();
     }
@@ -1104,7 +1104,7 @@ mod closure_counts {
             let (e, is_proj) = graph(&mut rng, n, 5);
             let succ = Csr::from_edges(n, &e);
             let w = work();
-            let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: 64, threads: 2 }, &|_, _| {});
+            let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: 64, threads: 2 }, None, &|_, _| {});
             std::fs::remove_dir_all(&w).ok();
             let b = balances(&succ, &is_proj, &c.proj, &is_proj);
             let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
@@ -1118,6 +1118,88 @@ mod closure_counts {
                 if x.biggest_group != u32::MAX {
                     assert_eq!(c.proj[x.biggest_group as usize] as u64, x.biggest);
                 }
+            }
+        }
+    }
+
+    /// The index holds every closure exactly, whatever the block size, and
+    /// its split equals the traversal's.
+    #[test]
+    fn index_holds_every_closure_and_splits_like_the_traversal() {
+        use crate::closure::{proj_mask, Index};
+        let mut rng = Rng::new(23);
+        for round in 0..11 {
+            // the last round is large enough for several sub-regions per region
+            let n = if round == 10 { 9000 } else { 1 + rng.below(500) };
+            let (e, is_proj) = graph(&mut rng, n, if round == 10 { 3 } else { 1 + round % 7 });
+            let succ = Csr::from_edges(n, &e);
+            let pm = proj_mask(&is_proj);
+            let configs: &[(usize, usize)] = if round == 10 { &[(16384, 2), (4096 + 64, 3)] } else { &[(64, 2), (192, 3), (4096, 1), (8192 + 128, 2)] };
+            for &(bits, threads) in configs {
+                let w = work();
+                let ix_dir = w.join("idx");
+                let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: bits, threads }, Some(&ix_dir), &|_, _| {});
+                let ix = Index::open(&ix_dir, n, e.len()).expect("index");
+                assert!(Index::open(&ix_dir, n, e.len() + 1).is_none(), "stale index is refused");
+                for v in 0..n as u32 {
+                    let mut want = vec![v];
+                    let mut seen = vec![false; n];
+                    seen[v as usize] = true;
+                    let mut i = 0;
+                    while i < want.len() {
+                        for &y in succ.neighbours(want[i]) {
+                            if !seen[y as usize] {
+                                seen[y as usize] = true;
+                                want.push(y);
+                            }
+                        }
+                        i += 1;
+                    }
+                    want.sort_unstable();
+                    assert_eq!(ix.members(v), want, "closure of {} (n {} bits {})", v, n, bits);
+                    assert_eq!(c.all[v as usize] as usize, want.len());
+                }
+                let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
+                let (mut d, comp) = Dag::new(n, &e, vec![1; n], wp);
+                let ident: Vec<u32> = (0..n as u32).collect();
+                let mut node_of = vec![0u32; n];
+                for (x, &cx) in comp.iter().enumerate() {
+                    node_of[cx as usize] = x as u32;
+                }
+                for v in (0..n as u32).filter(|v| n < 1000 || v % 37 == 0) {
+                    let a = ix.fanout(v, &succ, &pm, 6);
+                    let b = d.fanout(comp[v as usize], &ident, 6);
+                    assert_eq!((a.total, a.total_proj, a.own, a.own_proj), (b.total, b.total_proj, b.own, b.own_proj), "node {}", v);
+                    assert_eq!(a.hist, b.hist, "node {}", v);
+                    let key = |c: &crate::fanout::ChildStat, map: &dyn Fn(u32) -> u32| (map(c.node), c.closure, c.closure_proj, c.exclusive, c.exclusive_proj);
+                    let mut ca: Vec<_> = a.children.iter().map(|c| key(c, &|x| x)).collect();
+                    let mut cb: Vec<_> = b.children.iter().map(|c| key(c, &|x| node_of[x as usize])).collect();
+                    ca.sort_unstable();
+                    cb.sort_unstable();
+                    assert_eq!(ca, cb, "children of {}", v);
+                    // Pairs: the same overlaps for the same pairs of nodes
+                    // (ties in size may pick different children).
+                    let pairs = |f: &crate::fanout::Fanout, map: &dyn Fn(u32) -> u32| {
+                        let t = f.top.len();
+                        let mut out = Vec::new();
+                        for x in 0..t {
+                            for y in x + 1..t {
+                                let (p, q) = (map(f.top[x]), map(f.top[y]));
+                                out.push((p.min(q), p.max(q), f.pair[x * t + y]));
+                            }
+                        }
+                        out.sort_unstable();
+                        out
+                    };
+                    let (pa, pb) = (pairs(&a, &|x| x), pairs(&b, &|x| node_of[x as usize]));
+                    for p in &pa {
+                        if let Some(q) = pb.iter().find(|q| (q.0, q.1) == (p.0, p.1)) {
+                            assert_eq!(p.2, q.2, "pair {:?} of {}", (p.0, p.1), v);
+                        }
+                    }
+                    assert_eq!(a.top.len(), b.top.len());
+                }
+                std::fs::remove_dir_all(&w).ok();
             }
         }
     }

@@ -1,6 +1,6 @@
 //! lcas-viz: navigate how a Lean development's dependencies split.
 //!
-//!   lcas-viz OUTDIR [--project PREFIX]... [--root NAME] [--src LEAN_SRC_DIR]
+//!   lcas-viz OUTDIR [--project PREFIX]... [--library NAMES_FILE] [--root NAME] [--src LEAN_SRC_DIR]
 //!
 //! OUTDIR is an `lcas scan` output directory (decls.tsv, edges.bin).
 
@@ -1171,7 +1171,7 @@ impl eframe::App for App {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: lcas-viz OUTDIR [--project PREFIX]... [--root NAME] [--src LEAN_SRC_DIR] [--dump-flow]");
+    eprintln!("usage: lcas-viz OUTDIR [--project PREFIX]... [--library NAMES_FILE] [--root NAME] [--src LEAN_SRC_DIR] [--dump-flow]");
     eprintln!("                [--shots DIR (--script 'CMD; CMD...' | --script-file FILE)]");
     eprintln!("{}", script::HELP);
     std::process::exit(2)
@@ -1186,6 +1186,10 @@ fn main() -> eframe::Result {
     while let Some(a) = args.next() {
         match a.as_str() {
             "--project" => prefixes.push(args.next().unwrap_or_else(|| usage())),
+            "--library" => {
+                let n = lcas::report::load_library(&PathBuf::from(args.next().unwrap_or_else(|| usage())));
+                eprintln!("library names: {}", n);
+            }
             "--root" => root = args.next().unwrap_or_else(|| usage()),
             "--src" => src = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--dump-flow" => dump = true,
