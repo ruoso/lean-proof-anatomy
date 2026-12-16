@@ -29,7 +29,7 @@ jobs:
           - { os: macos-latest,   target: macos-arm64,    exe: '' }
           - { os: windows-latest, target: windows-x86_64, exe: '.exe' }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # rust-toolchain.toml in each crate selects stable; rustup installs it on first use
       - uses: Swatinem/rust-cache@v2
@@ -66,7 +66,7 @@ jobs:
             tar czf "$name.tar.gz" "$name"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lean-proof-anatomy-${{ matrix.target }}
           path: |
@@ -81,7 +81,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
