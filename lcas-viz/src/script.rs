@@ -15,6 +15,7 @@ pub const HELP: &str = "script commands (separated by ';' or newlines; '#' start
   search TEXT | rank-filter TEXT       fill the search box / the ranking filter
   theme light|dark    proj on|off      sort closure|exclusive    overlap open|closed
   theta PCT   collapse PCT   cols N   maxnodes N                  flow settings
+  colour folder|balance                colour mode of overview and flow
   size W H                             resize the window (points)
   hover X Y   click X Y   rclick X Y   dblclick X Y   move the pointer / click (pixels)
   wait N                               let N frames pass
@@ -112,15 +113,22 @@ impl Runner {
             "search" => {
                 app.search = rest();
                 app.run_search();
+                self.wait = 30; // the popup fades in
+                return;
             }
             "rank-filter" => {
                 app.rank_filter = rest();
                 app.rank_rows.clear();
             }
+            "colour" => app.by_folder = arg(1) == "folder",
             "theme" => ctx.set_theme(if arg(1) == "dark" { egui::Theme::Dark } else { egui::Theme::Light }),
             "proj" => app.proj = arg(1) == "on",
             "sort" => app.sort_exclusive = arg(1) == "exclusive",
-            "overlap" => app.open_overlap = Some(arg(1) == "open"),
+            "overlap" => {
+                app.open_overlap = Some(arg(1) == "open");
+                self.wait = 30; // the header animates open
+                return;
+            }
             "theta" => app.theta_pct = arg(1).parse().unwrap(),
             "collapse" => app.collapse_pct = arg(1).parse().unwrap(),
             "cols" => app.flow_cols = arg(1).parse().unwrap(),
@@ -134,6 +142,9 @@ impl Runner {
             "hover" => {
                 let p = self.pos(arg(1), arg(2));
                 self.events.push(egui::Event::PointerMoved(p));
+                // tooltips appear after a delay and fade in
+                self.wait = 60;
+                return;
             }
             "click" | "rclick" | "dblclick" => {
                 let p = self.pos(arg(1), arg(2));

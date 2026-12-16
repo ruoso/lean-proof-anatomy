@@ -4,6 +4,7 @@
 //!
 //! OUTDIR is an `lcas scan` output directory (decls.tsv, edges.bin).
 
+mod folders;
 mod model;
 mod script;
 mod source;
@@ -22,6 +23,7 @@ fn hex(s: &str) -> Color32 {
 
 /// Validated with the dataviz palette checker (ordinal, both modes).
 struct Palette {
+    dark: bool,
     exclusive: Color32,
     shared: Color32,
     other: Color32,
@@ -36,6 +38,7 @@ impl Palette {
     fn new(dark: bool) -> Palette {
         if dark {
             Palette {
+                dark: true,
                 exclusive: hex("#519ced"),
                 shared: hex("#1757ac"),
                 other: hex("#3a3a3a"),
@@ -43,7 +46,9 @@ impl Palette {
                 ramp: RAMP[3..12].iter().rev().map(|s| hex(s)).collect(),
             }
         } else {
-            Palette { exclusive: hex("#1b64be"), shared: hex("#84b9f3"), other: hex("#d9d9d9"), ramp: RAMP.iter().map(|s| hex(s)).collect() }
+            Palette {
+                dark: false,
+                exclusive: hex("#1b64be"), shared: hex("#84b9f3"), other: hex("#d9d9d9"), ramp: RAMP.iter().map(|s| hex(s)).collect() }
         }
     }
     /// Sequential colour for t in [0, 1].
@@ -61,6 +66,65 @@ impl Palette {
 fn short(name: &str) -> &str {
     let n = lcas::report::unprivate(name);
     n.strip_prefix("New.").unwrap_or(n)
+}
+
+/// `text` shortened in the middle (with "…") to fit `max_w` in `font`.
+fn fit(p: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
+    let w = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
+    if w(text) <= max_w {
+        return text.to_string();
+    }
+    let ch: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, ch.len());
+    let make = |k: usize| {
+        let head = k * 2 / 5;
+        let tail = k - head;
+        format!("{}…{}", ch[..head].iter().collect::<String>(), ch[ch.len() - tail..].iter().collect::<String>())
+    };
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        if w(&make(mid)) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    if lo == 0 { String::new() } else { make(lo) }
+}
+
+/// A declaration name (or a `first › … › last` chain of them) fitted to
+/// `max_w`: in full, else without namespaces, else just the last name, and
+/// only then shortened, keeping its end.
+fn fit_name(p: &egui::Painter, names: &[&str], font: &FontId, max_w: f32) -> String {
+    let w = |s: &str| p.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
+    let base = |n: &str| n.rsplit('.').next().unwrap_or(n).to_string();
+    let join = |xs: Vec<String>| match xs.len() {
+        0 => String::new(),
+        1 => xs[0].clone(),
+        2 => format!("{} › {}", xs[0], xs[1]),
+        k => format!("{} › ({}) › {}", xs[0], k - 2, xs[k - 1]),
+    };
+    let full = join(names.iter().map(|s| s.to_string()).collect());
+    let bare = join(names.iter().map(|s| base(s)).collect());
+    let last = base(names.last().copied().unwrap_or(""));
+    for c in [&full, &bare, &last] {
+        if w(c) <= max_w {
+            return c.clone();
+        }
+    }
+    // keep the end, which is what distinguishes names
+    let ch: Vec<char> = last.chars().collect();
+    let mut k = ch.len();
+    while k > 0 {
+        let t: String = std::iter::once('…').chain(ch[ch.len() - k..].iter().copied()).collect();
+        if w(&t) <= max_w {
+            return t;
+        }
+        k -= 1;
+    }
+    String::new()
+}
+
+/// A docstring without its Lean comment markers and markdown emphasis.
+fn clean_doc(s: &str) -> String {
+    let t = s.trim().trim_start_matches("/--").trim_start_matches("/-!").trim_end_matches("-/").trim();
+    t.replace("**", "").replace("__", "")
 }
 
 fn num(x: u64) -> String {
@@ -96,6 +160,7 @@ pub(crate) struct App {
     sort_exclusive: bool,
     search: String,
     search_hits: Vec<u32>,
+    search_anchor: Pos2,
     rank_filter: String,
     rank_rows: Vec<u32>,
     focus: u32,
@@ -104,12 +169,97 @@ pub(crate) struct App {
     collapse_pct: f32,
     flow_cols: usize,
     flow_max: usize,
+    folders: folders::Folders,
+    by_folder: bool,
     open_overlap: Option<bool>,
     busy: bool,
     script: Option<script::Runner>,
 }
 
 impl App {
+    fn folder_name(&self, v: u32) -> &str {
+        self.folders.path(v, self.m.is_proj[v as usize])
+    }
+
+    fn folder_colour(&self, pal: &Palette, v: u32) -> Color32 {
+        self.folders.colour(v, pal.dark, pal.other)
+    }
+
+    /// The top-level directories and their children as swatches, and the
+    /// whole tree on demand.
+    fn folder_legend(&self, ui: &mut egui::Ui, pal: &Palette) {
+        let f = &self.folders;
+        let col = |d: u32| if pal.dark { f.dirs[d as usize].dark } else { f.dirs[d as usize].light };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(egui::RichText::new("Folders:").small());
+            for &t in &f.dirs[0].children {
+                ui.strong(&f.dirs[t as usize].name);
+                for &c in &f.dirs[t as usize].children {
+                    swatch(ui, col(c), &f.dirs[c as usize].name);
+                }
+                ui.separator();
+            }
+            swatch(ui, pal.other, "library / top level");
+        });
+        egui::CollapsingHeader::new(egui::RichText::new("all folders").small()).id_salt("folder_tree").show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(260.0).id_salt("folder_tree_scroll").show(ui, |ui| {
+                fn walk(ui: &mut egui::Ui, f: &folders::Folders, d: u32, col: &dyn Fn(u32) -> Color32) {
+                    for &c in &f.dirs[d as usize].children {
+                        ui.horizontal(|ui| {
+                            ui.add_space(14.0 * (f.dirs[c as usize].depth as f32 - 1.0));
+                            swatch(ui, col(c), &format!("{}  ({})", f.dirs[c as usize].name, num(f.total(c) as u64)));
+                        });
+                        walk(ui, f, c, col);
+                    }
+                }
+                walk(ui, f, 0, &col);
+            });
+        });
+    }
+
+    /// A clickable breadcrumb, eliding the middle of long chains.
+    fn crumbs(&self, ui: &mut egui::Ui, chain: &[u32], current: Option<u32>) -> Option<u32> {
+        let mut clicked = None;
+        let n = chain.len();
+        let (head, tail) = if n > 7 { (2, 4) } else { (n, 0) };
+        let mut show: Vec<Option<u32>> = chain[..head].iter().map(|&c| Some(c)).collect();
+        if tail > 0 {
+            show.push(None);
+            show.extend(chain[n - tail..].iter().map(|&c| Some(c)));
+        }
+        for (i, item) in show.into_iter().enumerate() {
+            if i > 0 {
+                ui.label("›");
+            }
+            match item {
+                None => {
+                    let hidden: Vec<String> = chain[head..n - tail].iter().map(|&c| short(self.name(c)).to_string()).collect();
+                    ui.label(format!("… {} more", hidden.len())).on_hover_text(hidden.join("\n›  "));
+                }
+                Some(c) if Some(c) == current => {
+                    ui.strong(short(self.name(c)));
+                }
+                Some(c) => {
+                    if ui.link(short(self.name(c))).on_hover_text(self.name(c).to_string()).clicked() {
+                        clicked = Some(c);
+                    }
+                }
+            }
+        }
+        clicked
+    }
+
+    fn dom_chain(&self, v: u32) -> Vec<u32> {
+        let mut chain = vec![v];
+        let mut v = v;
+        while v != self.m.root && self.m.idom[v as usize] != lcas::dom::NONE {
+            v = self.m.idom[v as usize];
+            chain.push(v);
+        }
+        chain.reverse();
+        chain
+    }
+
     fn go(&mut self, v: u32) {
         let v = self.m.group[v as usize];
         if v != self.cur {
@@ -175,47 +325,38 @@ impl App {
             if r.changed() {
                 self.run_search();
             }
+            self.search_anchor = r.rect.left_bottom();
         });
         if !self.search_hits.is_empty() {
+            // a popup over the views, not a block that pushes them down
             let hits = self.search_hits.clone();
-            egui::ScrollArea::vertical().max_height(220.0).id_salt("hits").show(ui, |ui| {
-                for v in hits {
-                    let tag = if self.m.is_proj[v as usize] { "" } else { "  (library)" };
-                    if ui.selectable_label(false, format!("{}{}", self.name(v), tag)).clicked() {
-                        self.go(v);
-                        self.search.clear();
-                        self.search_hits.clear();
-                    }
-                }
+            let mut pick = None;
+            egui::Area::new(egui::Id::unique("search_hits")).order(egui::Order::Foreground).fixed_pos(self.search_anchor).show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(420.0);
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for v in hits {
+                            let tag = if self.m.is_proj[v as usize] { format!("  · {}", self.folder_name(v)) } else { "  (library)".into() };
+                            if ui.selectable_label(false, format!("{}{}", self.name(v), tag)).clicked() {
+                                pick = Some(v);
+                            }
+                        }
+                    });
+                });
             });
+            if let Some(v) = pick {
+                self.go(v);
+                self.search.clear();
+                self.search_hits.clear();
+            }
         }
         // Dominator chain of the current node.
-        ui.horizontal_wrapped(|ui| {
-            let mut chain = vec![self.cur];
-            let mut v = self.cur;
-            while v != self.m.root && self.m.idom[v as usize] != lcas::dom::NONE {
-                v = self.m.idom[v as usize];
-                chain.push(v);
-            }
-            chain.reverse();
-            let skip = chain.len().saturating_sub(7);
-            if skip > 0 {
-                ui.label("…");
-            }
-            for (i, &c) in chain.iter().enumerate().skip(skip) {
-                if i > skip {
-                    ui.label("›");
-                }
-                if c == self.cur {
-                    ui.strong(short(self.name(c)));
-                } else {
-                    let t = short(self.name(c)).to_string();
-                    self.link(ui, c, &t);
-                }
-            }
-        })
-        .response
-        .on_hover_text("Dominator chain: every path from the root to this declaration passes through each of these");
+        let chain = self.dom_chain(self.cur);
+        let r = ui.horizontal_wrapped(|ui| self.crumbs(ui, &chain, Some(self.cur)));
+        r.response.on_hover_text("Dominator chain: every path from the root to this declaration passes through each of these");
+        if let Some(c) = r.inner {
+            self.go(c);
+        }
     }
 
     fn detail(&mut self, ui: &mut egui::Ui) {
@@ -224,7 +365,7 @@ impl App {
         let (name, kind) = (d.name.clone(), d.kind.clone());
         ui.add(egui::Label::new(egui::RichText::new(&name).monospace().strong()).wrap());
         let mut tags = vec![kind];
-        tags.push(if self.m.is_proj[v as usize] { "project".into() } else { "library".into() });
+        tags.push(if self.m.is_proj[v as usize] { format!("project · {}", self.folder_name(v)) } else { "library".into() });
         let aux = self.m.group_size[v as usize].saturating_sub(1);
         if aux > 0 {
             tags.push(format!("+{} generated auxiliaries", aux));
@@ -248,12 +389,12 @@ impl App {
             if let Some(src) = self.src.as_mut() {
                 match src.find(&name).map(|l| (src.rel(l), l.file, l.line)) {
                     Some((rel, file, line)) => {
-                        ui.label(egui::RichText::new(rel).small());
+                        ui.label(egui::RichText::new(rel).size(12.0).weak());
                         let (doc, head) = src.snippet(&source::Loc { file, line });
                         if !doc.is_empty() {
-                            ui.add(egui::Label::new(egui::RichText::new(doc).small()).wrap());
+                            ui.add(egui::Label::new(egui::RichText::new(clean_doc(&doc)).size(13.0)).wrap());
                         }
-                        ui.add(egui::Label::new(egui::RichText::new(head).monospace().small()).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(head).monospace().size(12.0)).wrap());
                     }
                     None => {
                         ui.label(egui::RichText::new("source location not found").small().weak());
@@ -290,7 +431,7 @@ impl App {
             }
             ui.separator();
             let users: Vec<u32> = self.m.pred.neighbours(v).to_vec();
-            ui.label(format!("Used directly by {} declarations", users.len()));
+            ui.label(format!("Used directly by {} declaration{}", users.len(), if users.len() == 1 { "" } else { "s" }));
             for u in users.into_iter().take(60) {
                 let t = short(self.name(u)).to_string();
                 self.link(ui, u, &t);
@@ -373,14 +514,19 @@ impl App {
                 }
                 let label_w = (rect.width() * 0.42).min(520.0);
                 let text_col = ui.visuals().text_color();
+                let weak = ui.visuals().weak_text_color();
                 let name = short(&self.m.decls[c as usize].name);
-                p.with_clip_rect(Rect::from_min_size(rect.min, Vec2::new(label_w - 8.0, row_h))).text(
-                    Pos2::new(rect.min.x + 4.0, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    format!("{:>3}  {}", i + 1, name),
-                    FontId::proportional(13.0),
-                    text_col,
-                );
+                // folder chip, number, name, folder tag
+                p.rect_filled(Rect::from_min_size(Pos2::new(rect.min.x + 4.0, rect.center().y - 6.0), Vec2::new(6.0, 12.0)), CornerRadius::same(1), self.folder_colour(pal, c));
+                let tag = self.folder_name(c).to_string();
+                let tag_font = FontId::proportional(11.0);
+                let tag_w = p.layout_no_wrap(tag.clone(), tag_font.clone(), weak).size().x;
+                let font = FontId::proportional(13.0);
+                let room = label_w - 8.0 - 16.0 - tag_w - 10.0;
+                let label = fit(&p, &format!("{:>3}  {}", i + 1, name), &font, room);
+                let lw = p.layout_no_wrap(label.clone(), font.clone(), text_col).size().x;
+                p.text(Pos2::new(rect.min.x + 16.0, rect.center().y), Align2::LEFT_CENTER, label, font, text_col);
+                p.text(Pos2::new(rect.min.x + 16.0 + lw + 8.0, rect.center().y), Align2::LEFT_CENTER, tag, tag_font, weak);
                 let num_w = 150.0;
                 let bar_x = rect.min.x + label_w;
                 let bar_w = (rect.width() - label_w - num_w).max(20.0);
@@ -404,9 +550,11 @@ impl App {
                     text_col,
                 );
                 let full = self.m.decls[c as usize].name.clone();
+                let fname = self.folder_name(c).to_string();
                 let resp = resp.on_hover_ui(|ui| {
                     ui.strong(full);
                     ui.label(format!("closure {}  ·  exclusive {}  ·  shared {}", num(clos), num(excl), num(clos - excl)));
+                    ui.label(format!("folder: {}", fname));
                     ui.label("click to open its split");
                 });
                 if resp.clicked() {
@@ -423,88 +571,122 @@ impl App {
     }
 
     fn heatmap(&mut self, ui: &mut egui::Ui, pal: &Palette, top: &[u32], pair: &[(u64, u64)]) {
-        let t = top.len();
+        let t0 = top.len();
+        let proj = self.proj;
+        let f = self.w.cache.get(&self.cur).unwrap();
+        let clos_of = |n: u32| f.children.iter().find(|c| c.node == n).map(|c| if proj { c.closure_proj } else { c.closure }).unwrap_or(0);
+        // the children that reach something under the current measure, largest first
+        let mut idx: Vec<usize> = (0..t0).filter(|&i| clos_of(top[i]) > 0).collect();
+        idx.sort_by_key(|&i| std::cmp::Reverse(clos_of(top[i])));
+        let clos: Vec<u64> = idx.iter().map(|&i| clos_of(top[i])).collect();
+        let t = idx.len();
         if t < 2 {
             return;
         }
-        let proj = self.proj;
-        let f = self.w.cache.get(&self.cur).unwrap();
-        let clos: Vec<u64> = top
-            .iter()
-            .map(|&n| f.children.iter().find(|c| c.node == n).map(|c| if proj { c.closure_proj } else { c.closure }).unwrap_or(0))
-            .collect();
-        ui.label("Overlap between the largest children (share of the smaller closure):");
+        ui.label("Overlap between the largest children: the share of the smaller one's closure that the other also reaches.");
         let cell = 22.0;
+        let grid = cell * (t as f32 + 1.0);
+        let name_w = 420.0;
+        let legend_h = 34.0;
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(grid + name_w, grid + legend_h), Sense::click());
+        let p = ui.painter_at(rect);
+        let text_col = ui.visuals().text_color();
+        let weak = ui.visuals().weak_text_color();
         let dark = ui.visuals().dark_mode;
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(cell * (t as f32 + 1.0)), Sense::hover());
-            let p = ui.painter_at(rect);
-            let text_col = ui.visuals().text_color();
-            for i in 0..t {
-                p.text(rect.min + Vec2::new(cell * (i as f32 + 1.5), cell * 0.5), Align2::CENTER_CENTER, i + 1, FontId::monospace(11.0), text_col);
-                p.text(rect.min + Vec2::new(cell * 0.5, cell * (i as f32 + 1.5)), Align2::CENTER_CENTER, i + 1, FontId::monospace(11.0), text_col);
-            }
-            let hover = ui.ctx().pointer_hover_pos();
-            for a in 0..t {
-                for b in 0..t {
-                    if a == b {
-                        continue;
-                    }
-                    let (lo, hi) = (a.min(b), a.max(b));
-                    let ov = if proj { pair[lo * t + hi].1 } else { pair[lo * t + hi].0 };
-                    let den = clos[a].min(clos[b]).max(1);
-                    let frac = ov as f32 / den as f32;
-                    let r = Rect::from_min_size(rect.min + Vec2::new(cell * (b as f32 + 1.0), cell * (a as f32 + 1.0)), Vec2::splat(cell - 2.0));
-                    p.rect_filled(r, CornerRadius::same(2), pal.seq(frac));
+        for i in 0..t {
+            p.text(rect.min + Vec2::new(cell * (i as f32 + 1.5), cell * 0.5), Align2::CENTER_CENTER, i + 1, FontId::monospace(11.0), text_col);
+            p.text(rect.min + Vec2::new(cell * 0.5, cell * (i as f32 + 1.5)), Align2::CENTER_CENTER, i + 1, FontId::monospace(11.0), text_col);
+        }
+        let hover = resp.hover_pos();
+        let mut tip: Option<(usize, usize, u64, f32)> = None;
+        for a in 0..t {
+            for b in 0..t {
+                let r = Rect::from_min_size(rect.min + Vec2::new(cell * (b as f32 + 1.0), cell * (a as f32 + 1.0)), Vec2::splat(cell - 2.0));
+                if a == b {
+                    continue;
+                }
+                let (lo, hi) = (idx[a].min(idx[b]), idx[a].max(idx[b]));
+                let ov = if proj { pair[lo * t0 + hi].1 } else { pair[lo * t0 + hi].0 };
+                let frac = ov as f32 / clos[a].min(clos[b]).max(1) as f32;
+                if ov == 0 {
+                    p.rect_stroke(r.shrink(0.5), CornerRadius::same(2), egui::Stroke::new(1.0, weak), egui::StrokeKind::Inside);
+                } else {
+                    p.rect_filled(r, CornerRadius::same(2), pal.seq(frac.max(0.04)));
                     if frac >= 0.995 {
                         p.text(r.center(), Align2::CENTER_CENTER, "•", FontId::monospace(10.0), pal.seq_text(frac, dark));
                     }
-                    if hover.is_some_and(|h| r.contains(h)) {
-                        let (na, nb) = (self.m.decls[top[a] as usize].name.clone(), self.m.decls[top[b] as usize].name.clone());
-                        egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("heat_tip"), egui::PopupAnchor::Pointer).show(|ui| {
-                            ui.label(format!("{}  ∩  {}", short(&na), short(&nb)));
-                            ui.label(format!("{} shared · {:.0}% of the smaller", num(ov), frac * 100.0));
-                        });
-                    }
+                }
+                if hover.is_some_and(|h| r.contains(h)) {
+                    tip = Some((a, b, ov, frac));
                 }
             }
-            ui.vertical(|ui| {
-                for (i, &n) in top.iter().enumerate() {
-                    let tx = format!("{}  {}", i + 1, short(&self.m.decls[n as usize].name));
-                    self.link(ui, n, &tx);
+        }
+        // names, aligned with the rows; click to open
+        let mut go = None;
+        for a in 0..t {
+            let n = top[idx[a]];
+            let r = Rect::from_min_size(rect.min + Vec2::new(grid + 8.0, cell * (a as f32 + 1.0)), Vec2::new(name_w - 8.0, cell - 2.0));
+            let hov = hover.is_some_and(|h| r.contains(h));
+            if hov {
+                p.rect_filled(r, CornerRadius::same(2), ui.visuals().widgets.hovered.weak_bg_fill);
+                if resp.clicked() {
+                    go = Some(n);
                 }
+            }
+            p.rect_filled(Rect::from_min_size(r.min + Vec2::new(2.0, 4.0), Vec2::new(5.0, cell - 10.0)), CornerRadius::same(1), self.folder_colour(pal, n));
+            let font = FontId::proportional(13.0);
+            let label = fit(&p, &format!("{}  {}", a + 1, short(self.name(n))), &font, name_w - 24.0);
+            p.text(r.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, label, font, if hov { ui.visuals().hyperlink_color } else { text_col });
+        }
+        // legend
+        let ly = rect.min.y + grid + 8.0;
+        let mut x = rect.min.x + cell;
+        for k in 0..10 {
+            p.rect_filled(Rect::from_min_size(Pos2::new(x + k as f32 * 14.0, ly), Vec2::new(13.0, 12.0)), CornerRadius::ZERO, pal.seq((k as f32 + 0.5) / 10.0));
+        }
+        p.text(Pos2::new(x, ly + 14.0), Align2::LEFT_TOP, "0%", FontId::proportional(10.0), weak);
+        p.text(Pos2::new(x + 140.0, ly + 14.0), Align2::RIGHT_TOP, "100%", FontId::proportional(10.0), weak);
+        x += 160.0;
+        p.rect_stroke(Rect::from_min_size(Pos2::new(x, ly), Vec2::new(12.0, 12.0)), CornerRadius::same(2), egui::Stroke::new(1.0, weak), egui::StrokeKind::Inside);
+        p.text(Pos2::new(x + 18.0, ly + 6.0), Align2::LEFT_CENTER, "no overlap", FontId::proportional(11.0), text_col);
+        x += 100.0;
+        p.text(Pos2::new(x, ly + 6.0), Align2::LEFT_CENTER, "•  the smaller is contained in the other", FontId::proportional(11.0), text_col);
+        if let Some((a, b, ov, frac)) = tip {
+            let (na, nb) = (self.name(top[idx[a]]).to_string(), self.name(top[idx[b]]).to_string());
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("heat_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                ui.label(format!("{}  ∩  {}", short(&na), short(&nb)));
+                ui.label(format!("{} shared · {:.0}% of the smaller", num(ov), frac * 100.0));
             });
-        });
+        }
+        if let Some(n) = go {
+            self.go(n);
+        }
     }
 
     fn overview(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         let proj = self.proj;
         // breadcrumb for the focus
-        ui.horizontal_wrapped(|ui| {
-            let mut chain = vec![self.focus];
-            let mut v = self.focus;
-            while v != self.m.root && self.m.idom[v as usize] != lcas::dom::NONE {
-                v = self.m.idom[v as usize];
-                chain.push(v);
-            }
-            chain.reverse();
-            let skip = chain.len().saturating_sub(6);
-            if skip > 0 {
-                ui.label("…");
-            }
-            for &c in chain.iter().skip(skip) {
-                if ui.link(short(self.name(c))).clicked() {
-                    self.focus = c;
-                }
-                ui.label("›");
-            }
+        let chain = self.dom_chain(self.focus);
+        if let Some(c) = ui.horizontal_wrapped(|ui| self.crumbs(ui, &chain, Some(self.focus))).inner {
+            self.focus = c;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Colour by");
+            ui.selectable_value(&mut self.by_folder, true, "folder");
+            ui.selectable_value(&mut self.by_folder, false, "balance");
         });
-        ui.label(
-            egui::RichText::new(
-                "Dominator tree: each block holds what is reachable from the root only through it. Width: declarations dominated. \
-                 Colour: balance (darker = more evenly split). Click to focus, right-click to select, double-click for its split.",
-            )
-            .small(),
+        if self.by_folder {
+            self.folder_legend(ui, pal);
+        }
+        ui.add(
+            egui::Label::new(egui::RichText::new(if self.by_folder {
+                "Dominator tree: each block holds what is reachable from the root only through it. Width: declarations dominated (not the whole \
+                 closure: shared dependencies sit higher up). Click to focus, right-click to select, double-click for its split."
+            } else {
+                "Dominator tree: each block holds what is reachable from the root only through it. Width: declarations dominated (not the whole \
+                 closure). Colour: balance (darker = more evenly split). Click to focus, right-click to select, double-click for its split."
+            }).size(12.0))
+            .wrap(),
         );
         let avail = ui.available_rect_before_wrap();
         let (rect, _) = ui.allocate_exact_size(avail.size(), Sense::hover());
@@ -520,24 +702,27 @@ impl App {
         while let Some((v, x0, x1, depth)) = stack.pop() {
             let y = rect.min.y + depth as f32 * row_h;
             let r = Rect::from_min_max(Pos2::new(x0, y), Pos2::new(x1 - 1.0, y + row_h - 2.0));
-            let (fill, t) = match self.m.balance.get(&v) {
-                Some(b) if b.total > 0 => {
-                    let t = (b.total - b.biggest) as f32 / b.total as f32;
-                    (pal.seq(0.15 + 0.85 * t), 0.15 + 0.85 * t)
+            let (fill, ink) = if self.by_folder {
+                let c = self.folder_colour(pal, v);
+                (c, if c == pal.other { ui.visuals().text_color() } else { folders::ink_on(c) })
+            } else {
+                match self.m.balance.get(&v) {
+                    Some(b) if b.total > 0 => {
+                        let t = 0.15 + 0.85 * (b.total - b.biggest) as f32 / b.total as f32;
+                        (pal.seq(t), pal.seq_text(t, dark))
+                    }
+                    _ if self.m.is_proj[v as usize] => (pal.seq(0.0), pal.seq_text(0.0, dark)),
+                    _ => (pal.other, ui.visuals().text_color()),
                 }
-                _ if self.m.is_proj[v as usize] => (pal.seq(0.0), 0.0),
-                _ => (pal.other, 0.0),
             };
             p.rect_filled(r, CornerRadius::same(2), fill);
-            if r.width() > 50.0 {
-                let txt = short(self.name(v));
-                p.with_clip_rect(r.shrink(3.0)).text(
-                    Pos2::new(r.min.x + 4.0, r.center().y),
-                    Align2::LEFT_CENTER,
-                    format!("{}  {}", txt, num(weight(&self.m, v))),
-                    FontId::proportional(12.0),
-                    pal.seq_text(t, dark),
-                );
+            if r.width() > 40.0 {
+                let font = FontId::proportional(12.0);
+                let n = format!("  {}", num(weight(&self.m, v)));
+                let nw = p.layout_no_wrap(n.clone(), font.clone(), ink).size().x;
+                let label = fit_name(&p, &[short(self.name(v))], &font, r.width() - 8.0 - nw);
+                let label = if label.is_empty() { String::new() } else { label + &n };
+                p.text(Pos2::new(r.min.x + 4.0, r.center().y), Align2::LEFT_CENTER, label, font, ink);
             }
             if hover.is_some_and(|h| r.contains(h)) {
                 tip = Some(v);
@@ -575,8 +760,10 @@ impl App {
         if let Some(v) = tip {
             let (name, dd, dp) = (self.name(v).to_string(), self.m.dominated[v as usize], self.m.dominated_proj[v as usize]);
             let bal = self.m.balance.get(&v).map(|b| (b.total - b.biggest, b.total));
+            let fname = self.folder_name(v).to_string();
             egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("ov_tip"), egui::PopupAnchor::Pointer).show(|ui| {
                 ui.strong(name);
+                ui.label(format!("folder: {}", fname));
                 ui.label(format!("dominates {} declarations ({} project)", num(dd), num(dp)));
                 if let Some((b, t)) = bal {
                     ui.label(format!("balance {} of project closure {}", num(b), num(t)));
@@ -594,8 +781,12 @@ impl App {
     fn flow(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         use lcas::fanout::PartKind;
         let proj = self.proj;
-        ui.horizontal(|ui| {
-            ui.label("Own band from");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Colour by");
+            ui.selectable_value(&mut self.by_folder, true, "folder");
+            ui.selectable_value(&mut self.by_folder, false, "balance");
+            ui.separator();
+            ui.label("Show children from");
             ui.add(egui::Slider::new(&mut self.theta_pct, 0.5..=30.0).suffix("% of parent").logarithmic(true));
             ui.separator();
             ui.label("Collapse steps whose one child carries");
@@ -611,15 +802,18 @@ impl App {
                 self.flow_focus = self.m.root;
             }
         });
-        ui.label(
+        if self.by_folder {
+            self.folder_legend(ui, pal);
+        }
+        ui.add(egui::Label::new(
             egui::RichText::new(
                 "A fresh traversal from the focus. Shown: dependencies whose project closure is at least the threshold share of their parent's, largest \
                  first. A declaration used by several shown nodes appears once, after its deepest user, with a band from each (bands may skip columns); \
                  each user carries an equal share of it. A node's height is its own hidden dependencies plus those shares. Steps with one dominant child \
-                 collapse (first › … › last). Click: refocus · double-click: split view · right-click: details.",
+                 collapse (first › … › last). Click: refocus · double-click: split view · right-click: details. Hover a band for what it carries.",
             )
-            .small(),
-        );
+            .size(12.0),
+        ).wrap());
         let key = (self.flow_focus, (self.theta_pct * 10.0).round() as u32, (self.collapse_pct * 10.0).round() as u32, self.flow_cols, proj, self.flow_max);
         let ready = self.w.part(key).is_some();
         if !ready {
@@ -684,6 +878,9 @@ impl App {
         let x_of = |col: usize| rect.min.x + col as f32 * col_w;
         let colour = |n: &lcas::fanout::PartNode| -> (Color32, f32) {
             let PartKind::Branch(ch) = &n.kind;
+            if self.by_folder {
+                return (self.folder_colour(pal, ch[0]), 0.5);
+            }
             match self.m.balance.get(ch.last().unwrap()) {
                 Some(b) if b.total > 0 => {
                     let t = 0.15 + 0.85 * (b.total - b.biggest) as f32 / b.total as f32;
@@ -695,6 +892,9 @@ impl App {
         // bands, in DFS order of their sources so offsets stack without crossing
         let mut out_off = vec![0f32; nn];
         let mut in_off = vec![0f32; nn];
+        let hover = ui.ctx().pointer_hover_pos().filter(|h| rect.contains(*h));
+        // (source, target, x0, x1, source y, target y, height, band index)
+        let mut geo: Vec<(usize, usize, f32, f32, f32, f32, f32, usize)> = Vec::new();
         for &i in &dfs {
             for &bi in &out_edges[i] {
                 let b = fl.bands[bi];
@@ -708,6 +908,7 @@ impl App {
                 out_off[i] += h;
                 in_off[t] += h;
                 let (x0, x1) = (x_of(fl.nodes[i].col) + node_w, x_of(fl.nodes[t].col));
+                geo.push((i, t, x0, x1, sy, ty, h, bi));
                 let (c, _) = colour(&fl.nodes[i]);
                 let band = c.gamma_multiply(if dark { 0.45 } else { 0.35 });
                 let mut mesh = egui::Mesh::default();
@@ -728,7 +929,6 @@ impl App {
                 p.add(egui::Shape::mesh(mesh));
             }
         }
-        let hover = ui.ctx().pointer_hover_pos();
         let mut hover_node: Option<usize> = None;
         for &i in &dfs {
             let n = &fl.nodes[i];
@@ -742,22 +942,75 @@ impl App {
             if h >= 11.0 || n.col + 1 == cols {
                 let v = num(val(n.value).round() as u64);
                 let PartKind::Branch(ch) = &n.kind;
-                let users = if n.users > 1 { format!("  · {} users", n.users) } else { String::new() };
-                let label = match ch.len() {
-                    1 => format!("{}  {}{}", short(self.name(ch[0])), v, users),
-                    2 => format!("{} › {}  {}{}", short(self.name(ch[0])), short(self.name(ch[1])), v, users),
-                    _ => format!("{} › … ({}) › {}  {}{}", short(self.name(ch[0])), ch.len() - 2, short(self.name(*ch.last().unwrap())), v, users),
-                };
+                let users = if n.users > 1 { format!(" · {} users", n.users) } else { String::new() };
+                let names: Vec<&str> = ch.iter().map(|&c| short(self.name(c))).collect();
                 let lx = r.max.x + 4.0;
-                let room = if n.col + 1 == cols { label_w + col_w } else { col_w - node_w - 8.0 };
-                p.with_clip_rect(Rect::from_min_size(Pos2::new(lx, r.min.y - 8.0), Vec2::new(room, h + 16.0)).intersect(rect)).text(
-                    Pos2::new(lx, r.min.y + h.min(16.0) / 2.0),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(12.0),
-                    text_col,
-                );
+                let room = if n.col + 1 == cols { label_w + col_w - 8.0 } else { col_w - node_w - 8.0 };
+                let room = room.min(rect.max.x - lx - 4.0);
+                let font = FontId::proportional(12.0);
+                let small = FontId::proportional(11.0);
+                let meta = format!("{}{}", v, users);
+                let y = r.min.y + h.min(16.0) / 2.0;
+                let name = fit_name(&p, &names, &font, room);
+                p.text(Pos2::new(lx, y), Align2::LEFT_CENTER, name, font, text_col);
+                if h >= 26.0 {
+                    // the folder without its top level; just its last part if that does not fit
+                    let path = self.folder_name(ch[0]);
+                    let sub = path.split_once('/').map(|x| x.1).unwrap_or(path);
+                    let mut text = format!("{} · {}", meta, sub);
+                    if p.layout_no_wrap(text.clone(), small.clone(), text_col).size().x > room {
+                        text = format!("{} · {}", meta, sub.rsplit('/').next().unwrap_or(sub));
+                    }
+                    let meta = fit(&p, &text, &small, room);
+                    p.text(Pos2::new(lx, y + 14.0), Align2::LEFT_CENTER, meta, small, ui.visuals().weak_text_color());
+                }
             }
+        }
+        // the band under the pointer, if no node is
+        let hover_band = if hover_node.is_some() {
+            None
+        } else {
+            hover.and_then(|hp| {
+                geo.iter().rev().find(|g| {
+                    if hp.x < g.2 || hp.x > g.3 || g.3 <= g.2 {
+                        return false;
+                    }
+                    let u = (hp.x - g.2) / (g.3 - g.2);
+                    let e = u * u * (3.0 - 2.0 * u);
+                    let top = g.4 + (g.5 - g.4) * e;
+                    hp.y >= top && hp.y <= top + g.6.max(2.0)
+                })
+            })
+        };
+        if let Some(&(i, t, x0, x1, sy, ty, h, bi)) = hover_band {
+            // outline the band and say what it carries
+            let st = egui::Stroke::new(1.5, text_col);
+            let pts = |off: f32| -> Vec<Pos2> {
+                (0..=24)
+                    .map(|s| {
+                        let u = s as f32 / 24.0;
+                        let e = u * u * (3.0 - 2.0 * u);
+                        Pos2::new(x0 + (x1 - x0) * u, sy + (ty - sy) * e + off)
+                    })
+                    .collect()
+            };
+            p.add(egui::Shape::line(pts(0.0), st));
+            p.add(egui::Shape::line(pts(h.max(1.0)), st));
+            let b = fl.bands[bi];
+            let carried = if proj { b.3 } else { b.2 };
+            let (src, dst) = (fl.nodes[i].clone(), fl.nodes[t].clone());
+            let first = |n: &lcas::fanout::PartNode| {
+                let PartKind::Branch(ch) = &n.kind;
+                short(self.name(*ch.last().unwrap())).to_string()
+            };
+            let (sn, dn) = (first(&src), first(&dst));
+            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), egui::Id::unique("band_tip"), egui::PopupAnchor::Pointer).show(|ui| {
+                ui.label(format!("{}  →  {}", sn, dn));
+                ui.label(format!("carries {} declarations ({})", num(carried.round() as u64), if proj { "project" } else { "all" }));
+                if dst.users > 1 {
+                    ui.label(format!("{} is used by {} shown nodes; each carries an equal share of its {}", dn, dst.users, num(val(dst.value).round() as u64)));
+                }
+            });
         }
         if let Some(i) = hover_node {
             let n = fl.nodes[i].clone();
@@ -772,6 +1025,11 @@ impl App {
             } else {
                 all
             };
+            lines.push(format!("folder: {}", self.folder_name(ch[0])));
+            lines.push(format!(
+                "height {}: its own hidden dependencies plus equal shares of the shown nodes it uses (its whole closure only when it is the focus)",
+                num(val(n.value).round() as u64)
+            ));
             if n.users > 1 {
                 lines.push(format!("used by {} shown nodes, each carrying an equal share", n.users));
             }
@@ -801,12 +1059,18 @@ impl App {
         }
     }
 
-    fn ranking(&mut self, ui: &mut egui::Ui) {
+    fn ranking(&mut self, ui: &mut egui::Ui, pal: &Palette) {
         ui.horizontal(|ui| {
-            ui.label("Filter:");
+            ui.label("Filter (name, or a folder name):");
             if ui.text_edit_singleline(&mut self.rank_filter).changed() || self.rank_rows.is_empty() {
                 let q = self.rank_filter.to_lowercase();
-                self.rank_rows = self.m.ranking.iter().copied().filter(|&v| q.is_empty() || self.m.decls[v as usize].name.to_lowercase().contains(&q)).collect();
+                self.rank_rows = self
+                    .m
+                    .ranking
+                    .iter()
+                    .copied()
+                    .filter(|&v| q.is_empty() || self.m.decls[v as usize].name.to_lowercase().contains(&q) || self.folder_name(v).to_lowercase().contains(&q))
+                    .collect();
             }
             ui.label(format!("{} of {} project declarations", self.rank_rows.len(), self.m.ranking.len()));
         });
@@ -820,9 +1084,10 @@ impl App {
             .column(egui_extras::Column::exact(70.0))
             .column(egui_extras::Column::exact(70.0))
             .column(egui_extras::Column::exact(50.0))
+            .column(egui_extras::Column::exact(190.0).clip(true))
             .column(egui_extras::Column::remainder().at_least(200.0).clip(true))
             .header(20.0, |mut h| {
-                for t in ["balance", "closure", "biggest", "kids", "declaration  ←  biggest child"] {
+                for t in ["balance", "closure", "biggest", "kids", "folder", "declaration  ←  biggest child"] {
                     h.col(|ui| {
                         ui.strong(t);
                     });
@@ -839,6 +1104,14 @@ impl App {
                             });
                         });
                     }
+                    row.col(|ui| {
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(2), self.folder_colour(pal, v));
+                            let path = self.folder_name(v);
+                            ui.add(egui::Label::new(path.split_once('/').map(|x| x.1).unwrap_or(path)).truncate()).on_hover_text(path);
+                        });
+                    });
                     row.col(|ui| {
                         let big = if b.biggest_group == u32::MAX { "-".to_string() } else { short(&self.m.decls[b.biggest_group as usize].name).to_string() };
                         ui.label(format!("{}  ←  {}", short(&self.m.decls[v as usize].name), big));
@@ -878,11 +1151,13 @@ impl eframe::App for App {
         let pal = Palette::new(ui.visuals().dark_mode);
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::right("detail").resizable(true).default_size(420.0).show(ui, |ui| self.detail(ui));
-        egui::CentralPanel::default().show(ui, |ui| match self.view {
+        // keep content clear of the side panel's edge
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin { left: 8, right: 22, top: 8, bottom: 8 });
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| match self.view {
             View::Split => self.split(ui, &pal),
             View::Overview => self.overview(ui, &pal),
             View::Flow => self.flow(ui, &pal),
-            View::Ranking => self.ranking(ui),
+            View::Ranking => self.ranking(ui, &pal),
         });
     }
 }
@@ -948,6 +1223,17 @@ fn main() -> eframe::Result {
         eprintln!("source index: {} declarations in {} files", s.by_name.len(), s.files.len());
         s
     });
+    let fdirs = folders::Folders::build(&m, sources.as_ref());
+    if sources.is_some() {
+        let tops: Vec<String> = fdirs.dirs[0].children.iter().map(|&t| format!("{} ({})", fdirs.dirs[t as usize].name, fdirs.total(t))).collect();
+        eprintln!("folders: {} directories; top level {}", fdirs.dirs.len() - 1, tops.join(", "));
+        if std::env::var_os("LCAS_VIZ_FOLDER_COLOURS").is_some() {
+            let hx = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
+            for d in fdirs.dirs.iter().skip(1) {
+                println!("{}\t{}\t{}\t{}", d.depth, d.path, hx(d.light), hx(d.dark));
+            }
+        }
+    }
     let root_id = m.root;
     let shots = match (shots_dir, script_src) {
         (Some(d), Some(sc)) => {
@@ -973,6 +1259,7 @@ fn main() -> eframe::Result {
         sort_exclusive: false,
         search: String::new(),
         search_hits: Vec::new(),
+        search_anchor: Pos2::ZERO,
         rank_filter: String::new(),
         rank_rows: Vec::new(),
         focus: root_id,
@@ -981,6 +1268,8 @@ fn main() -> eframe::Result {
         collapse_pct: 75.0,
         flow_cols: 6,
         flow_max: 80,
+        folders: fdirs,
+        by_folder: true,
         open_overlap: None,
         busy: false,
         script: shots.map(|(dir, cmds)| script::Runner::new(dir, cmds)),
