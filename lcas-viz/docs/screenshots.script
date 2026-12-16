@@ -1,0 +1,34 @@
+# Regenerates the README screenshots (headless):
+#   lcas-viz OUTDIR --project New. --src LEAN_SRC --shots lcas-viz/docs/img --script-file lcas-viz/docs/screenshots.script
+size 1500 950
+theme light
+
+# Flow of the whole proof, coloured by folder, and what a band carries
+view flow
+focus riemannHypothesis
+shot flow
+hover 300 700
+shot flow-band
+hover 1490 940
+
+# Split of the main inequality, with the overlap of its largest children
+view split
+focus star_inequality
+overlap open
+shot split
+
+# The fork where the two lower-bound halves meet
+focus Data.exists_hasSmallRatios_heightLe_liftDeterminant_div
+overlap closed
+shot split-fork
+
+# Dominator tree from the root
+view overview
+focus riemannHypothesis
+shot overview
+
+# Exhaustive balance ranking, filtered to one folder
+view ranking
+rank-filter Congruences
+select Selmer.exists_mFoldTwist_hasDenominatorsLe
+shot ranking
