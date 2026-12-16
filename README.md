@@ -1,0 +1,180 @@
+# Reading a machine-written Lean proof with code-analysis tools
+
+This repository applies large-scale code-analysis techniques to the Lean 4 proof of the Riemann Hypothesis by Levent Alpöge with Claude. It works on the human-readable edition of that proof ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)): 216,571 declarations including Mathlib, of which 20,131 are hand-written project theorems.
+
+The proof is too large to read front to back, so we ask the questions a refactoring tool would ask about a codebase:
+
+1. **What is duplicated?**
+   - Which statements are proved more than once under different names?
+   - Which are special cases of others?
+   - Which intermediate claims are proved inline again and again instead of becoming a lemma?
+2. **How is the whole put together?** Where does the weight sit, what does each part need on its own, and where are the forks?
+
+Two tools answer them:
+
+| | |
+|---|---|
+| [`lcas`](lcas) | A command-line analyser (and library) for `lean4export` dumps. It holds the canonicalisation and duplicate detection described below, and the dependency graph, dominator, fan-out and balance analyses. |
+| [`lcas-viz`](lcas-viz) | A desktop viewer for the dependency-graph side: split, dominator overview, flow (Sankey) and balance ranking. See [its README](lcas-viz/README.md) for screenshots. |
+
+This README is about the first question: how declarations are canonicalised so that duplication can be found **by content rather than by name**.
+
+## The problem with names
+
+In a codebase you find copy-paste by comparing code. In Lean, the things worth comparing are *statements*. The same statement can look different in many ways, none of which change its meaning:
+
+- different names for the theorem and its bound variables;
+- implicit, explicit and instance binders;
+- universe parameters named differently;
+- hypotheses in a different order;
+- a statement stated about a definition that is itself a copy of another definition.
+
+A text diff sees all of these as different. Elaborated kernel terms remove some of the noise (notation, tactics, `variable` sections), so `lcas` works on the **kernel export**: [`lean4export`](https://github.com/leanprover/lean4export)'s NDJSON, which has every declaration as a fully elaborated term. It then hashes each declaration at increasing levels of abstraction.
+
+## The canonicalisation, level by level
+
+### L0: content hashes (alpha-equivalence, proof irrelevance)
+
+Every expression gets a Merkle hash (BLAKE3, truncated to 128 bits):
+
+- **Bound variables** are de Bruijn indices in the export already, so their names don't matter. **Binder names and binder info** (implicit, instance, …) are ignored.
+- **Universe parameters** are hashed by their position in the declaration's parameter list, not their names.
+- **A constant** is hashed by the content hash of *its declaration*, not its name. So two definitions with identical bodies under different names hash the same, and so does everything stated in terms of either. Names enter only where Lean itself depends on them: inductive types are generative, and axioms and opaque constants can't be unfolded.
+- **A theorem's** content hash is its **statement** only. Proofs are irrelevant: two proofs of the same statement give the same theorem.
+
+Hashes are computed in export order, which is a dependency order, so every constant's hash is known before it is used.
+
+### L1: canonical statements (binder order, hypothesis order)
+
+Two theorems can state the same thing with their arguments in a different order: `∀ a b, P a → Q b → R a b` versus `∀ b a, Q b → P a → R a b`. L1 hashes a statement so that the order of its leading binders doesn't matter:
+
+1. **Number from the conclusion.** Split the type into its leading binders (the *telescope*) and its conclusion. Walk the conclusion in a fixed order and number each telescope variable at its first occurrence. Then walk the types of the numbered variables, numbering what they mention, until nothing new appears. These variables are fixed by the conclusion itself, so their numbering is canonical.
+2. **Group what is left into components.** The remaining binders are hypotheses, and variables that occur only in hypotheses. Two of them are connected if one's type mentions the other, and connected sets form *components*. A component is one hypothesis with its private variables, e.g. `(n : ℕ) (hn : 0 < n)` where nothing else mentions `n`.
+3. **Canonicalise each component on its own.** Within a component, the binders nothing else refers to are the roots. They are ordered greedily by hash, smallest first, and the component's variables get component-local numbers in that order.
+4. **Combine.** The statement hash combines:
+   - the numbered conclusion;
+   - the types of the numbered variables;
+   - the **sorted multiset** of component hashes.
+   
+   The first two together are also kept separately as the statement's **key**.
+
+The greedy step can tie when two roots have the same provisional hash. Ties are counted, 137 theorems here, and can only make two equal statements hash differently. They can never make two different statements hash alike, because the hash is still a hash of a correct encoding of the statement.
+
+A **self-check** guards the implementation. Every N-th theorem is rebuilt with its leading binders in a random order that still respects dependencies, and the canonical hash must not change. On the readable edition there were 6,815 checks on genuinely permuted statements and 2,053 where no other order was possible or the random order happened to be the original. All matched, with 0 mismatches.
+
+### Clauses
+
+A conclusion `A ∧ B ∧ C` is split into **clauses**, each canonicalised with the same telescope. Then a theorem that proves `A ∧ B` can be matched against one that proves only `B`.
+
+### Subsumption: special cases
+
+Two clauses with the same **key** (same conclusion and same conclusion-fixed variables) differ only in their components, i.e. their extra hypotheses. If one clause's components are a **sub-multiset** of the other's, the one with more hypotheses is a special case: it follows from the other by ignoring the extra hypotheses. `lcas report` buckets clauses by key and tests multiset inclusion within each bucket.
+
+**Near pairs** are same-key clauses whose components differ in exactly one place, e.g. one hypothesis strengthened or weakened. They are candidates for a common generalisation, not proven relations.
+
+### Fragments: claims inside proofs
+
+Duplication in a proof isn't only between theorems. A claim proved inline with `have` or `let` in many proofs is a lemma that was never extracted.
+
+With `scan --fragments`, `lcas` finds these inside proof terms. A `have` becomes a beta-redex `(fun h => body) proof` and a `let` stays a `let`. Each claim is canonicalised as a statement over its **local context**, the binders in scope at that point. Then:
+
+- a fragment whose canonical statement equals or is subsumed by an **existing written lemma** could have been proved by that lemma. A fragment whose proof already applies that lemma, i.e. the head constant of its proof term, is filtered out;
+- fragments with the same canonical statement in **several declarations** are repeated inline proofs.
+
+### Bridges: proving the matches are real
+
+A hash match is a claim, so `lcas bridges` turns each one into a **proof** a kernel can check. For every equal-statement or subsumption pair (B follows from A), it builds:
+
+```text
+B := fun (b₀ : B₀) … (bₙ : Bₙ) => @A b_{σ(0)} … b_{σ(m)}
+```
+
+Here σ maps A's binders to B's through their canonical roles. Extra hypotheses of B are simply not passed.
+
+Each bridge is first checked **structurally**: after substituting σ, every binder type of A and A's conclusion must be syntactically identical to the corresponding ones of B. Then all bridges are appended to the export as new theorems and handed to an independent kernel, [con-ron](https://github.com/leanprover/con-ron). Alongside them, a **negative control** export contains a deliberately wrong bridge.
+
+On the readable edition:
+- con-ron **accepted all 24,927 bridges**: 216,571 + 24,927 = 241,498 declarations;
+- it **rejected the control** with `application type mismatch` at `LcasBridge.bad_b4`.
+
+So every equality and subsumption `lcas` reports is a kernel-checked theorem, not a heuristic.
+
+## What it finds in the readable proof
+
+From `lcas report --project New.`:
+
+| | count |
+|---|---|
+| theorems | 177,376 (20,131 project-written) |
+| redundant theorems at L0 (same statement as another) | 23,935 |
+| … at L1 (also up to binder order) | 24,614 (679 more) |
+| project-written theorems sharing a statement with another project-written one | 20 at L0, **26 at L1** |
+| project-written theorems restating a library theorem | 2 |
+| project-written clauses that are special cases of another | 35, all with a written subsumer |
+| near pairs between project-written clauses | 478 |
+| `have`/`let` claims in project-written proofs | 38,167 |
+| … provable directly by an existing written lemma | 555 |
+| claims proved inline in 2 or more project-written declarations | 1,007 (797 with no lemma of that statement; 45 of those in 5 or more) |
+
+What this says:
+
+- **The written theorems are hardly duplicated.** Only 26 of 20,131 restate another. Almost all of the 24,614 redundant theorems are compiler-generated restatements (`_simp_`, `_proof_`, equation lemmas). The report separates written from generated names, because only written ones are refactoring targets.
+- **The real duplication is inside proofs.** 797 claims are proved inline in several places with no lemma stating them. One of them appears in 38 declarations. These are the extract-a-lemma refactorings.
+- **Real examples.** `New.Floors.IntegralPlace.IsLargeLatticeData.box_eq` (`Spanning/Frames/BesselVector.lean`) and `…boxSet_eq` (`Spanning/Frames/StandardLevel.lean`) both prove `F.boxSet = unitaryLevel integers 1 T.splitGram`, with different proofs, in two files. Their L0 hashes differ, and only L1 matches them. Subsumption also finds intended patterns, e.g. `isBlockRule_iff_isMatch_of_le` is the `card n ≤ card n'` case from which `isBlockRule_iff_isMatch` is proved by symmetry. Not every match is a mistake.
+
+### Using the matches in the dependency graph
+
+The canonical forms also make the dependency graph more honest. At the `stmt` level, `lcas dom` merges into one node:
+- hand-written theorems with the same canonical statement;
+- hand-written definitions with the same content.
+
+Every such merge is backed by a bridge or by definitional identity. It merges 216,571 declarations into 148,621 nodes, compared with 149,837 when only generated auxiliaries are folded into their owners. Dominator analysis then no longer credits a lemma for being "needed" when an identical lemma elsewhere would do. [`lcas-viz`](lcas-viz) builds its views on the same graph.
+
+## Usage
+
+Build each crate, always with a bounded `-j`:
+
+```sh
+(cd lcas && cargo build --release -j 8)
+(cd lcas-viz && cargo build --release -j 8)
+```
+
+Get a `lean4export` NDJSON (format 3) export of the development, then:
+
+```sh
+# hashes, canonical statements, clauses, fragments and the dependency graph (≈3 min here)
+zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR --fragments
+
+# duplicate groups, subsumption, near pairs, fragment matches
+lcas report OUTDIR --project New.          # or --library NAMES_FILE
+
+# bridges as NDJSON, ready to append to the export and check with a kernel
+zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
+
+# structure of the dependency graph
+lcas dom OUTDIR --level stmt --root riemannHypothesis
+lcas fanout OUTDIR --project New.
+lcas balance OUTDIR --project New.
+```
+
+`WORKDIR` holds large memory-mapped scratch columns and must be on a real disk, not tmpfs. The scan maps its columns from files, so it doesn't need the whole expression graph in RAM.
+
+| output | contents |
+|---|---|
+| `decls.tsv`, `clauses.tsv` | Per declaration: kind, L0 content hash, L1 statement hash, key, binder roles, component count, ties. Per clause: key and components. |
+| `l0_groups.tsv`, `l1_groups.tsv` | Groups of theorems with the same statement, tagged written/generated and project/library. |
+| `subsumed.tsv`, `near.tsv` | Special cases with their subsumers; one-component-apart pairs. |
+| `frag_lemma.tsv`, `frag_repeated.tsv` | Inline claims an existing lemma proves; claims proved inline in several declarations. |
+| `pairs.tsv`, `bridges.tsv`, `bridges.ndjson` | Candidate pairs, bridge status, and the bridge declarations. |
+| `edges.bin` | The dependency graph: one `u32` pair per edge between declaration indices. |
+| `report.txt`, `dom_*.txt`, `balance.tsv` | Summaries. |
+
+The viewer reads `OUTDIR` directly; see [lcas-viz/README.md](lcas-viz/README.md).
+
+## Caveats
+
+- **Matches are exact, up to the stated abstractions.** Statements that are equal only after unfolding a definition, rewriting, or changing `≤` to `<` + `=` are not found. Near pairs are the only approximate signal.
+- **Ties and the greedy component order only cause missed matches,** never false ones, and every reported match is kernel-checked through a bridge.
+- **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …), and **"project" by namespace prefix** or by an explicit `--library` list.
+- **Fragments see the elaborated term.** A `have` that a tactic elaborated differently, or one inlined by the elaborator, can't be found.
+- **Redundancy isn't always a defect.** A without-loss-of-generality case lemma and its general form are both meant to be there.
