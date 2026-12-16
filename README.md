@@ -178,3 +178,9 @@ The viewer reads `OUTDIR` directly; see [lcas-viz/README.md](lcas-viz/README.md)
 - **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …), and **"project" by namespace prefix** or by an explicit `--library` list.
 - **Fragments see the elaborated term.** A `have` that a tactic elaborated differently, or one inlined by the elaborator, can't be found.
 - **Redundancy isn't always a defect.** A without-loss-of-generality case lemma and its general form are both meant to be there.
+
+## License
+
+BSD 3-Clause; see [LICENSE](LICENSE).
+
+The proof analysed here, and the declaration names, statements and docstrings visible in the screenshots and examples, come from [lsernau/grh-lean](https://github.com/lsernau/grh-lean): Apache License 2.0, Copyright 2026 Anthropic, PBC.
