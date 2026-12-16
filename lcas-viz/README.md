@@ -15,7 +15,7 @@ It was built to study the machine-generated Lean proof of the Riemann Hypothesis
 
 ![The flow view at the root of the proof](docs/img/flow.png)
 
-*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (25,442 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 2 users.*
+*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (28,028 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 2 users.*
 
 The docs that come with the proof give its logical skeleton: Theorems A, B, C, then `star_inequality`, then `grh`. This tool adds what the docs can't state:
 - **sizes**;
@@ -61,6 +61,7 @@ This is an icicle of the dominator tree. Node *d* dominates *x* if every depende
 
 The Flow view treats the focus as a fresh starting point and lays out everything it depends on, left to right.
 - **Which nodes appear.** A dependency is shown if its project closure is at least a chosen share of its parent's ("Show children from", default 5%).
+- **Hidden nodes.** Everything not shown belongs to its **lowest shown ancestors**: the shown nodes that need it with no shown node below them that also needs it. If there are several, it is split equally. This depends only on what reaches what, so a proof that mentions a lemma and also that lemma's own dependency gets no extra share.
 - **Shared nodes.** A node used by several shown nodes appears **once**, one column after its deepest user, with a band from each user. Bands may skip columns.
 - **Chains.** A step where one child carries almost everything (default ≥ 75%) collapses into a `first › (k) › last` chain.
 - **Hovering** a band shows what it carries; hovering a node explains its height. The sliders set the threshold, the collapse level, the columns and the maximum number of nodes.
@@ -144,16 +145,16 @@ The sizes are saved as `closure.bin` and the index next to it, in the output dir
 The flow diagram is computed in two phases.
 
 1. **Choose what to show, and where.** Starting at the focus, visible nodes are added largest first. A candidate qualifies if its project closure is at least θ of its parent's and at least 0.25% of the focus's, up to a node budget.
-   - Two visible nodes are linked when one reaches the other without passing through a third visible node.
+   - Two visible nodes are linked when one reaches the other and no third visible node lies between them: the transitive reduction of reachability.
    - A node's column is its longest path from the focus, so a shared node lands after its deepest user.
    - A node with a single visible child that carries most of it, and has no other visible user, merges into a chain.
    - Nodes beyond the column limit are dropped.
-2. **Compute the bands.** One pass over the closure gives each hidden node to its nearest visible ancestors, split equally among them.
+2. **Compute the bands.** Each hidden node goes to its lowest visible ancestors, split equally among them. Nothing walks the graph: the visible nodes' closures are read from the closure index, 64 node ids at a time. For each hidden id, the set of visible nodes reaching it gives its lowest members directly.
    - A visible node's value is its own part plus an equal share of each visible child: V(v) = own(v) + Σ V(c) / users(c).
    - The band v → c carries V(c) / users(c).
    - By induction, every node's inflow equals its value and the focus holds exactly its whole closure. Tests check this on random graphs.
 
-This takes about 0.5 s for the whole proof.
+This takes about 0.1 s for this proof, and 0.5 s at the root of the original machine-written one (1.1 million nodes). The earlier rule gave a hidden node to every visible node with a path to it avoiding other visible nodes. That depended on incidental edges: at this proof's root it moved half of the hidden mass, and it couldn't be computed from closures. Tests check that adding edges already implied by other paths changes nothing.
 
 ### 6. Folder colours at any depth
 

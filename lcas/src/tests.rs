@@ -1220,65 +1220,93 @@ mod closure_counts {
 }
 
 mod partition {
-    use crate::fanout::{Dag, PartKind, PartParams};
+    use crate::closure::{closure_counts, proj_mask, Index, Params};
+    use crate::dom::Csr;
+    use crate::fanout::{PartKind, PartParams, Partition};
+    use crate::flow::partition;
     use crate::permute::Rng;
 
     fn params(theta: f64, collapse: f64) -> PartParams {
         PartParams { theta, collapse, max_cols: 12, min_abs: 0.0, max_nodes: 1000, proj: false }
     }
 
-    /// The Dag, comp ids, groups (identity) in comp ids, closure sizes in comp ids.
-    fn dag(n: usize, e: &[(u32, u32)]) -> (Dag, Vec<u32>, Vec<u32>, Vec<f64>) {
-        let (d, comp) = Dag::new(n, e, vec![1; n], vec![1; n]);
-        let mut cg = vec![0u32; n];
-        let mut sz = vec![0f64; n];
-        for v in 0..n {
-            cg[comp[v] as usize] = comp[v];
-            let mut seen = vec![false; n];
-            let mut st = vec![v as u32];
-            seen[v] = true;
-            let mut c = 0;
-            while let Some(x) = st.pop() {
-                c += 1;
-                for &(a, b) in e {
-                    if a == x && !seen[b as usize] {
-                        seen[b as usize] = true;
-                        st.push(b);
-                    }
-                }
-            }
-            sz[comp[v] as usize] = c as f64;
-        }
-        (d, comp, cg, sz)
+    /// A graph given with dependents first (0 is the root, edges go to higher
+    /// numbers), stored the other way round as the index needs: node x is
+    /// `id(x) = n - 1 - x`.
+    struct G {
+        n: usize,
+        succ: Csr,
+        ix: Index,
+        size: Vec<f64>,
+        all: Vec<u64>,
+        _w: std::path::PathBuf,
     }
 
-    fn node(p: &crate::fanout::Partition, c: u32) -> usize {
-        p.nodes.iter().position(|n| matches!(&n.kind, PartKind::Branch(ch) if ch.contains(&c))).unwrap()
+    impl G {
+        fn new(n: usize, e: &[(u32, u32)]) -> G {
+            G::with_proj(n, e, None)
+        }
+        /// With a project mask (original numbering), sizes are project
+        /// closures without the node itself, as in the viewer: they tie.
+        fn with_proj(n: usize, e: &[(u32, u32)], proj: Option<&[bool]>) -> G {
+            let id = |x: u32| n as u32 - 1 - x;
+            let mut es: Vec<(u32, u32)> = e.iter().map(|&(a, b)| (id(a), id(b))).collect();
+            es.sort_unstable();
+            es.dedup();
+            let succ = Csr::from_edges(n, &es);
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let w = std::env::temp_dir().join(format!("lcas-flow-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+            let all_proj: Vec<bool> = match proj {
+                None => vec![true; n],
+                Some(p) => (0..n).map(|v| p[n - 1 - v]).collect(),
+            };
+            let c = closure_counts(&succ, &all_proj, &w, &Params { block_bits: 128, threads: 2 }, Some(&w.join("idx")), &|_, _| {});
+            let ix = Index::open(&w.join("idx"), n, es.len()).unwrap();
+            let size = match proj {
+                None => c.all.iter().map(|&x| x as f64).collect(),
+                Some(_) => (0..n).map(|v| (c.proj[v] - all_proj[v] as u32) as f64).collect(),
+            };
+            G { n, succ, ix, size, all: proj_mask(&all_proj), _w: w }
+        }
+        fn id(&self, x: u32) -> u32 {
+            self.n as u32 - 1 - x
+        }
+        fn part(&self, pp: &PartParams) -> Partition {
+            partition(&self.ix, &self.succ, &self.all, self.id(0), &|v| self.size[v as usize], pp)
+        }
+        fn node(&self, p: &Partition, x: u32) -> usize {
+            let v = self.id(x);
+            p.nodes.iter().position(|n| matches!(&n.kind, PartKind::Branch(ch) if ch.contains(&v))).unwrap()
+        }
+    }
+
+    impl Drop for G {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self._w).ok();
+        }
     }
 
     #[test]
     fn shared_nodes_take_bands_from_their_users() {
         // 0 root; 1 a, 2 b; 3 x (used by a and b), 4 y (a), 5 z (b), 6 w (under x)
-        let e = [(0, 1), (0, 2), (1, 3), (2, 3), (1, 4), (2, 5), (3, 6)];
-        let (mut d, comp, cg, sz) = dag(7, &e);
-        let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &params(0.0, 2.0));
+        let g = G::new(7, &[(0, 1), (0, 2), (1, 3), (2, 3), (1, 4), (2, 5), (3, 6)]);
+        let p = g.part(&params(0.0, 2.0));
         assert_eq!(p.nodes[0].value.0, 7.0, "the focus holds its closure");
-        let x = node(&p, comp[3]);
+        let x = g.node(&p, 3);
         let inb: Vec<f64> = p.bands.iter().filter(|b| b.1 == x).map(|b| b.2).collect();
         assert_eq!(inb, vec![1.0, 1.0], "x and w, half from a and half from b");
         assert_eq!(p.nodes[x].value.0, 2.0);
         assert_eq!(p.nodes[x].users, 2);
         assert_eq!(p.nodes[x].col, 2);
-        assert_eq!(p.nodes[node(&p, comp[1])].value.0, 3.0, "a, y and half of x's");
+        assert_eq!(p.nodes[g.node(&p, 1)].value.0, 3.0, "a, y and half of x's");
     }
 
     #[test]
     fn single_large_children_collapse_into_a_chain() {
         // 0 -> 1 -> {2, 3}; 2 -> 4, 3 -> 4
-        let e = [(0, 1), (1, 2), (1, 3), (2, 4), (3, 4)];
-        let (mut d, comp, cg, sz) = dag(5, &e);
-        let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &params(0.0, 0.75));
-        assert!(matches!(&p.nodes[0].kind, PartKind::Branch(c) if c == &vec![comp[0], comp[1]]));
+        let g = G::new(5, &[(0, 1), (1, 2), (1, 3), (2, 4), (3, 4)]);
+        let p = g.part(&params(0.0, 0.75));
+        assert!(matches!(&p.nodes[0].kind, PartKind::Branch(c) if c == &vec![g.id(0), g.id(1)]));
         let kids: Vec<f64> = p.bands.iter().filter(|b| b.0 == 0).map(|b| b.2).collect();
         assert_eq!(kids, vec![1.5, 1.5], "2 and 3, each with half of 4");
     }
@@ -1287,44 +1315,94 @@ mod partition {
     /// its bands come from a1 and b.
     #[test]
     fn shared_nodes_sit_after_their_deepest_user() {
-        let e = [(0, 1), (0, 2), (1, 3), (1, 4), (3, 9), (2, 9), (4, 5), (9, 10)];
-        let (mut d, comp, cg, sz) = dag(11, &e);
-        let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &params(0.0, 2.0));
-        let x = node(&p, comp[9]);
+        let g = G::new(11, &[(0, 1), (0, 2), (1, 3), (1, 4), (3, 9), (2, 9), (4, 5), (9, 10)]);
+        let p = g.part(&params(0.0, 2.0));
+        let x = g.node(&p, 9);
         let mut srcs: Vec<(usize, f64)> = p.bands.iter().filter(|b| b.1 == x).map(|b| (b.0, b.2)).collect();
         srcs.sort_by_key(|s| s.0);
-        let mut want = vec![(node(&p, comp[3]), 1.0), (node(&p, comp[2]), 1.0)];
+        let mut want = vec![(g.node(&p, 3), 1.0), (g.node(&p, 2), 1.0)];
         want.sort_by_key(|s| s.0);
         assert_eq!(srcs, want);
-        assert_eq!(p.nodes[x].col, p.nodes[node(&p, comp[3])].col + 1);
-        assert_eq!(p.nodes[node(&p, comp[1])].value.0, 5.0);
+        assert_eq!(p.nodes[x].col, p.nodes[g.node(&p, 3)].col + 1);
+        assert_eq!(p.nodes[g.node(&p, 1)].value.0, 5.0);
     }
 
-    /// Inflow equals value, outflow never exceeds it, and the focus holds
-    /// its whole closure, whatever is visible.
+    /// u -> c -> x, and u also mentions x directly. x is c's: the shortcut
+    /// edge adds neither a share of x to u nor a band from u to c's level.
     #[test]
-    fn conserves() {
+    fn a_shortcut_edge_does_not_change_ownership() {
+        // 0 root -> 1 u; 1 -> 2 c, 1 -> 5 (u's own); 2 -> 3 x -> 4; and 1 -> 3
+        let e = [(0, 1), (1, 2), (1, 5), (2, 3), (3, 4)];
+        let mut pp = params(0.0, 2.0);
+        pp.max_nodes = 3; // root, u, c visible; x, 4, 5 hidden
+        let plain = G::new(6, &e);
+        let mut e2 = e.to_vec();
+        e2.push((1, 3));
+        let short = G::new(6, &e2);
+        let (p, q) = (plain.part(&pp), short.part(&pp));
+        let c = plain.node(&p, 2);
+        assert_eq!(p.nodes[c].value.0, 3.0, "c, x and 4");
+        let key = |g: &G, p: &Partition| {
+            let mut v: Vec<(Vec<u32>, usize, i64, usize)> =
+                p.nodes.iter().map(|n| (match &n.kind { PartKind::Branch(ch) => ch.clone() }, n.col, (n.value.0 * 1e6) as i64, n.users)).collect();
+            v.sort();
+            let _ = g;
+            v
+        };
+        assert_eq!(key(&plain, &p), key(&short, &q));
+        assert_eq!(p.bands.len(), q.bands.len());
+    }
+
+    fn random(rng: &mut Rng, n: usize) -> Vec<(u32, u32)> {
+        let mut e = Vec::new();
+        for s in 1..n {
+            for _ in 0..rng.below(4) {
+                e.push((rng.below(s) as u32, s as u32));
+            }
+        }
+        for s in 1..n.min(9) {
+            e.push((0, s as u32));
+        }
+        e.sort_unstable();
+        e.dedup();
+        e
+    }
+
+    fn closures(n: usize, e: &[(u32, u32)]) -> Vec<Vec<bool>> {
+        (0..n)
+            .map(|v| {
+                let mut seen = vec![false; n];
+                let mut st = vec![v as u32];
+                seen[v] = true;
+                while let Some(x) = st.pop() {
+                    for &(a, b) in e {
+                        if a == x && !seen[b as usize] {
+                            seen[b as usize] = true;
+                            st.push(b);
+                        }
+                    }
+                }
+                seen
+            })
+            .collect()
+    }
+
+    /// Inflow equals value, outflow never exceeds it, the focus holds its
+    /// whole closure, and every hidden node is split among exactly its
+    /// lowest visible ancestors (checked from explicit closures).
+    #[test]
+    fn conserves_and_gives_hidden_nodes_to_their_lowest_visible_ancestors() {
         let mut rng = Rng::new(11);
         for round in 0..30 {
             let n = 30 + rng.below(150);
-            let mut e = Vec::new();
-            for s in 1..n {
-                for _ in 0..rng.below(4) {
-                    e.push((rng.below(s) as u32, s as u32));
-                }
-            }
-            for s in 1..n.min(9) {
-                e.push((0, s as u32));
-            }
-            e.sort_unstable();
-            e.dedup();
-            let (mut d, comp, cg, sz) = dag(n, &e);
+            let e = random(&mut rng, n);
+            let g = G::new(n, &e);
             let theta = [0.0, 0.05, 0.2][round % 3];
             let mut pp = params(theta, [2.0, 0.75, 0.6][round % 3]);
             pp.max_cols = 3 + round % 5;
             pp.max_nodes = 5 + rng.below(60);
-            let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &pp);
-            assert!((p.nodes[0].value.0 - sz[comp[0] as usize]).abs() < 1e-9, "focus {} vs closure {}", p.nodes[0].value.0, sz[comp[0] as usize]);
+            let p = g.part(&pp);
+            assert!((p.nodes[0].value.0 - g.size[g.id(0) as usize]).abs() < 1e-9, "focus {} vs closure {}", p.nodes[0].value.0, g.size[g.id(0) as usize]);
             for (i, node) in p.nodes.iter().enumerate() {
                 let inn: f64 = p.bands.iter().filter(|b| b.1 == i).map(|b| b.2).sum();
                 let out: f64 = p.bands.iter().filter(|b| b.0 == i).map(|b| b.2).sum();
@@ -1337,6 +1415,69 @@ mod partition {
                     assert!(p.nodes[b.0].col < node.col, "bands go right");
                 }
             }
+            // Own parts (value minus outflow) from explicit closures.
+            let cl = closures(n, &e); // in the original numbering
+            let units: Vec<Vec<u32>> = p.nodes.iter().map(|nd| match &nd.kind { PartKind::Branch(ch) => ch.iter().map(|&v| g.id(v)).collect() }).collect();
+            let reaches = |u: usize, x: usize| units[u].iter().any(|&a| cl[a as usize][x]);
+            let visible: Vec<bool> = (0..n).map(|x| units.iter().any(|u| u.contains(&(x as u32)))).collect();
+            let mut own = vec![0f64; units.len()];
+            for (u, us) in units.iter().enumerate() {
+                own[u] += us.len() as f64;
+            }
+            for x in 0..n {
+                if visible[x] || !cl[0][x] {
+                    continue;
+                }
+                let s: Vec<usize> = (0..units.len()).filter(|&u| reaches(u, x)).collect();
+                let low: Vec<usize> = s.iter().copied().filter(|&u| !s.iter().any(|&w| w != u && units[w].iter().any(|&m| reaches(u, m as usize)))).collect();
+                for &u in &low {
+                    own[u] += 1.0 / low.len() as f64;
+                }
+            }
+            for (i, node) in p.nodes.iter().enumerate() {
+                let out: f64 = p.bands.iter().filter(|b| b.0 == i).map(|b| b.2).sum();
+                assert!((node.value.0 - out - own[i]).abs() < 1e-9, "own part of node {}: {} vs {}", i, node.value.0 - out, own[i]);
+            }
+        }
+    }
+
+    /// Adding edges implied by existing paths changes nothing.
+    #[test]
+    fn shortcut_edges_change_nothing() {
+        let mut rng = Rng::new(5);
+        for round in 0..20 {
+            let n = 30 + rng.below(120);
+            let e = random(&mut rng, n);
+            let cl = closures(n, &e);
+            let mut e2 = e.clone();
+            for _ in 0..n {
+                let a = rng.below(n);
+                let bs: Vec<usize> = (a + 1..n).filter(|&b| cl[a][b]).collect();
+                if !bs.is_empty() {
+                    e2.push((a as u32, bs[rng.below(bs.len())] as u32));
+                }
+            }
+            // Project sizes tie (non-project nodes add nothing), which is
+            // where direct successors would change the choice.
+            let proj: Vec<bool> = (0..n).map(|_| rng.below(3) > 0).collect();
+            let (g, h) = (G::with_proj(n, &e, Some(&proj)), G::with_proj(n, &e2, Some(&proj)));
+            let mut pp = params([0.0, 0.05, 0.2][round % 3], [2.0, 0.75][round % 2]);
+            pp.max_nodes = 5 + rng.below(40);
+            pp.max_cols = 4 + round % 4;
+            let canon = |g: &G, p: &Partition| {
+                let name = |i: usize| match &p.nodes[i].kind {
+                    PartKind::Branch(ch) => ch.clone(),
+                };
+                let mut nodes: Vec<_> = (0..p.nodes.len()).map(|i| (name(i), p.nodes[i].col, (p.nodes[i].value.0 * 1e6).round() as i64, p.nodes[i].users)).collect();
+                nodes.sort();
+                let mut bands: Vec<_> = p.bands.iter().map(|b| (name(b.0), name(b.1), (b.2 * 1e6).round() as i64)).collect();
+                bands.sort();
+                let _ = g;
+                (nodes, bands)
+            };
+            let (p, q) = (g.part(&pp), h.part(&pp));
+            assert_eq!(canon(&g, &p), canon(&h, &q), "round {}", round);
+            assert!(e2.len() > e.len());
         }
     }
 }

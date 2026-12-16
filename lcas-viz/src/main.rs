@@ -816,8 +816,9 @@ impl App {
         ui.add(egui::Label::new(
             egui::RichText::new(
                 "A fresh traversal from the focus. Shown: dependencies whose project closure is at least the threshold share of their parent's, largest \
-                 first. A node used by several shown nodes appears once, after its deepest user, with a band from each (bands may skip columns); \
-                 each user carries an equal share of it. A node's height is its own hidden dependencies plus those shares. Steps with one dominant child \
+                 first. A hidden dependency belongs to the lowest shown nodes that need it, split equally. A node used by several shown nodes \
+                 appears once, after its deepest user, with a band from each (bands may skip columns); each user carries an equal share of it. \
+                 A node's height is its hidden part plus those shares. Steps with one dominant child \
                  collapse (first › … › last). Click: refocus · double-click: split view · right-click: details. Hover a band for what it carries.",
             )
             .size(12.0),

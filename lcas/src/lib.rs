@@ -7,6 +7,7 @@ pub mod canon;
 pub mod closure;
 pub mod dom;
 pub mod fanout;
+pub mod flow;
 pub mod graph;
 pub mod hash;
 pub mod nodes;

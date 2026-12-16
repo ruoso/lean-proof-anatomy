@@ -7,7 +7,7 @@
 
 use lcas::dom::{Csr, NONE};
 use lcas::closure::{self, balances, Balance};
-use lcas::fanout::{Dag, Fanout, PartKind, PartParams, Partition};
+use lcas::fanout::{Fanout, PartParams, Partition};
 use lcas::graph::{analyse, dominated_weight, load, DeclRow};
 use lcas::nodes::{Labels, Nodes};
 use lcas::report::{is_project, unprivate};
@@ -182,42 +182,20 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
     });
     say(t0, "balances");
 
-    // The fan-out worker owns the component graph: the content graph is
-    // acyclic, so one component per node.
-    let wa = vec![1u64; n];
-    let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
-    let (dag, comp) = Dag::new(n, &nodes.edges, wa, wp);
-    assert_eq!(dag.n, n, "the content graph is acyclic");
-    let mut node_of = vec![0u32; n];
-    for (v, &c) in comp.iter().enumerate() {
-        node_of[c as usize] = v as u32;
-    }
-    let cgroup: Vec<u32> = (0..n as u32).collect();
-    // Sizes for choosing what the flow shows: exact project closures.
-    let sizes: Vec<f64> = {
-        let mut v = vec![0f64; n];
-        for x in 0..n {
-            v[comp[x] as usize] = (counts.proj[x] - is_proj[x] as u32) as f64;
-        }
-        v
-    };
+    // The worker answers splits and flows from the closure index. Sizes
+    // for choosing what the flow shows: exact project closures.
+    let sizes: Vec<f64> = (0..n).map(|x| (counts.proj[x] - is_proj[x] as u32) as f64).collect();
     let pmask = closure::proj_mask(&is_proj);
     let (tx, rx_req) = channel::<Req>();
     let (tx_res, rx) = channel::<Res>();
     std::thread::spawn(move || {
-        let mut dag = dag;
         while let Ok(req) = rx_req.recv() {
             let res = match req {
                 // The split: set algebra on the children's closures.
                 Req::Fanout(v) => Res::Fanout(v, index.fanout(v, &succ, &pmask, 12)),
                 Req::Part(k) => {
                     let pp = PartParams { theta: k.1 as f64 / 1000.0, collapse: k.2 as f64 / 1000.0, max_cols: k.3, min_abs: 0.0025, max_nodes: k.5, proj: k.4 };
-                    let mut p = dag.partition(comp[k.0 as usize], &cgroup, &|g| sizes[g as usize], &pp);
-                    for nd in p.nodes.iter_mut() {
-                        let PartKind::Branch(ch) = &mut nd.kind;
-                        ch.iter_mut().for_each(|x| *x = node_of[*x as usize]);
-                    }
-                    Res::Part(k, p)
+                    Res::Part(k, lcas::flow::partition(&index, &succ, &pmask, k.0, &|g| sizes[g as usize], &pp))
                 }
             };
             if tx_res.send(res).is_err() {

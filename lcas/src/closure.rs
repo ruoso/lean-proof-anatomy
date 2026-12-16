@@ -470,6 +470,28 @@ impl Index {
         Some(Row { sub, masks, words: &d[1 + ns..1 + ns + nw] })
     }
 
+    /// Whether `v` reaches `x` (itself included), reading one word.
+    pub fn contains(&self, v: u32, x: u32) -> bool {
+        if x > v {
+            return false;
+        }
+        let r = x as usize / self.bb;
+        let Some(row) = self.row(v, r) else { return false };
+        let o = x as usize - r * self.bb;
+        let (word, bit) = (o / 64, o % 64);
+        let (s, j) = (word / SUB, word % SUB);
+        if (row.sub >> s) & 1 == 0 {
+            return false;
+        }
+        let mi = (row.sub & ((1u64 << s) - 1)).count_ones() as usize;
+        let m = row.masks[mi];
+        if (m >> j) & 1 == 0 {
+            return false;
+        }
+        let wi = row.masks[..mi].iter().map(|x| x.count_ones() as usize).sum::<usize>() + (m & ((1u64 << j) - 1)).count_ones() as usize;
+        (row.words[wi] >> bit) & 1 == 1
+    }
+
     /// The closure of `v`, as node ids (for tests and small closures).
     pub fn members(&self, v: u32) -> Vec<u32> {
         let mut out = Vec::new();
