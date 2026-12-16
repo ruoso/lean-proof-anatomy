@@ -132,7 +132,9 @@ Every such merge is backed by a bridge or by definitional identity. It merges 21
 
 ## Usage
 
-Build each crate, always with a bounded `-j`:
+Prebuilt binaries of `lcas` and `lcas-viz` for Linux (x86_64), macOS (arm64) and Windows (x86_64) are attached to each [release](https://github.com/ruoso/lean-proof-anatomy/releases). The viewer runs everywhere. Running `lcas scan` on Windows isn't recommended: its scratch columns rely on sparse files, which NTFS doesn't create by default, so the scan would allocate tens of gigabytes on disk.
+
+To build from source instead, build each crate, always with a bounded `-j`:
 
 ```sh
 (cd lcas && cargo build --release -j 8)
