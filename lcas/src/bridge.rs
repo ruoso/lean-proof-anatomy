@@ -2,7 +2,9 @@
 //! follows from A by reordering arguments and ignoring extra hypotheses,
 //! build the proof term
 //!
-//!     fun (b₀ : B₀) … (bₙ : Bₙ) => @A b_{σ(0)} … b_{σ(m)}
+//! ```text
+//! fun (b₀ : B₀) … (bₙ : Bₙ) => @A b_{σ(0)} … b_{σ(m)}
+//! ```
 //!
 //! as lean4export NDJSON records, so that an independent kernel can check it
 //! against the export. Before emitting, each bridge is checked structurally:

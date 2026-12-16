@@ -579,3 +579,233 @@ pub fn run_balance(dir: &Path, prefixes: &[String], top: usize) {
     }
     eprintln!("wrote {}", path.display());
 }
+
+// ------------------------------------------------------------ partition
+
+/// One node of a flow partition.
+#[derive(Clone, Debug)]
+pub enum PartKind {
+    /// A declaration group, or a collapsed chain of them (first to last).
+    Branch(Vec<u32>),
+}
+
+#[derive(Clone, Debug)]
+pub struct PartNode {
+    pub kind: PartKind,
+    /// Column: the longest path from the focus among visible nodes.
+    pub col: usize,
+    /// (all, project): its own part plus its shares of its visible children.
+    pub value: (f64, f64),
+    /// Visible nodes using it directly.
+    pub users: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Partition {
+    pub nodes: Vec<PartNode>,
+    /// (from, to, all, project)
+    pub bands: Vec<(usize, usize, f64, f64)>,
+}
+
+pub struct PartParams {
+    /// A child is shown if its size is at least this share of its parent's...
+    pub theta: f64,
+    /// A node with one visible child, used by nothing else visible, merges
+    /// with it if the child has at least this share of its size.
+    pub collapse: f64,
+    pub max_cols: usize,
+    /// ... and at least this share of the focus's size.
+    pub min_abs: f64,
+    pub max_nodes: usize,
+    pub proj: bool,
+}
+
+impl Dag {
+    /// Flow diagram of closure(root), as a fresh traversal from it.
+    ///
+    /// Phase 1 picks visible groups (largest first, by `size`, children
+    /// against their parent and the focus) and merges single-child chains;
+    /// visible nodes are linked when one reaches the other without passing
+    /// through a third, and sit at the longest path from the focus.
+    ///
+    /// Phase 2: a hidden declaration belongs equally to the nearest visible
+    /// nodes above it; V(v) = own(v) + sum of V(c)/users(c) over its visible
+    /// children, and the band v -> c carries V(c)/users(c). Inflows equal
+    /// values and the focus holds the whole closure.
+    pub fn partition(&mut self, root: u32, group: &[u32], size: &dyn Fn(u32) -> f64, p: &PartParams) -> Partition {
+        let cl = self.closure(root);
+        let m = cl.len();
+        let mut members: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for x in 0..m {
+            members.entry(group[cl[x] as usize]).or_default().push(x);
+        }
+        let rootg = group[root as usize];
+        let s0 = size(rootg).max(1.0);
+        let children = |g: u32| -> Vec<u32> {
+            let mut out: Vec<u32> = Vec::new();
+            for &x in &members[&g] {
+                for &y in self.succ.neighbours(cl[x]) {
+                    let h = group[y as usize];
+                    if h != g && !out.contains(&h) {
+                        out.push(h);
+                    }
+                }
+            }
+            out
+        };
+
+        // Phase 1: visible groups, largest first.
+        let mut chain: Vec<Vec<u32>> = vec![vec![rootg]];
+        let mut vid: FxHashMap<u32, usize> = FxHashMap::from_iter([(rootg, 0)]);
+        let mut heap: std::collections::BinaryHeap<(u64, u32)> = std::collections::BinaryHeap::new();
+        let offer = |heap: &mut std::collections::BinaryHeap<(u64, u32)>, g: u32| {
+            let sg = size(g);
+            for c in children(g) {
+                let sc = size(c);
+                if sc > 0.0 && sc >= p.theta * sg && sc >= p.min_abs * s0 {
+                    heap.push(((sc * 1000.0) as u64, c));
+                }
+            }
+        };
+        offer(&mut heap, rootg);
+        while chain.len() < p.max_nodes {
+            let Some((_, g)) = heap.pop() else { break };
+            if vid.contains_key(&g) {
+                continue;
+            }
+            vid.insert(g, chain.len());
+            chain.push(vec![g]);
+            offer(&mut heap, g);
+        }
+
+        let wv = |x: usize| (self.w_all[cl[x] as usize] as f64, self.w_proj[cl[x] as usize] as f64);
+        loop {
+            // Visible parents and own parts, in one pass in dependency order.
+            let nv = chain.len();
+            let words = nv.div_ceil(64);
+            let mut lab = vec![0u64; m * words];
+            let mut parents: Vec<Vec<usize>> = vec![Vec::new(); nv];
+            let mut own = vec![(0.0f64, 0.0f64); nv];
+            for x in 0..m {
+                let l = &lab[x * words..(x + 1) * words];
+                let bits: Vec<usize> = (0..nv).filter(|&b| (l[b / 64] >> (b % 64)) & 1 == 1).collect();
+                let w = wv(x);
+                if let Some(&i) = vid.get(&group[cl[x] as usize]) {
+                    for b in bits {
+                        if b != i && !parents[i].contains(&b) {
+                            parents[i].push(b);
+                        }
+                    }
+                    own[i].0 += w.0;
+                    own[i].1 += w.1;
+                    for v in &mut lab[x * words..(x + 1) * words] {
+                        *v = 0;
+                    }
+                    lab[x * words + i / 64] |= 1 << (i % 64);
+                } else if !bits.is_empty() {
+                    let f = 1.0 / bits.len() as f64;
+                    for b in bits {
+                        own[b].0 += w.0 * f;
+                        own[b].1 += w.1 * f;
+                    }
+                }
+                for &y in self.succ.neighbours(cl[x]) {
+                    let q = self.pos[y as usize] as usize;
+                    for wi in 0..words {
+                        let v = lab[x * words + wi];
+                        lab[q * words + wi] |= v;
+                    }
+                }
+            }
+            let mut kids: Vec<Vec<usize>> = vec![Vec::new(); nv];
+            for (c, ps) in parents.iter().enumerate() {
+                for &u in ps {
+                    kids[u].push(c);
+                }
+            }
+            // Collapse single-child steps (disjoint merges, all in one round).
+            let szs: Vec<f64> = chain.iter().map(|ch| size(*ch.last().unwrap())).collect();
+            let mut touched = vec![false; nv];
+            let mut merged = false;
+            for v in 0..nv {
+                if kids[v].len() != 1 {
+                    continue;
+                }
+                let c = kids[v][0];
+                if touched[v] || touched[c] || parents[c].len() != 1 || szs[c] < p.collapse * szs[v] {
+                    continue;
+                }
+                touched[v] = true;
+                touched[c] = true;
+                let moved = std::mem::take(&mut chain[c]);
+                chain[v].extend(moved);
+                merged = true;
+            }
+            if merged {
+                chain.retain(|ch| !ch.is_empty());
+                vid.clear();
+                for (i, ch) in chain.iter().enumerate() {
+                    for &g in ch {
+                        vid.insert(g, i);
+                    }
+                }
+                continue;
+            }
+            // Levels: longest path, in topological order (Kahn).
+            let mut indeg: Vec<usize> = parents.iter().map(|ps| ps.len()).collect();
+            let mut order: Vec<usize> = (0..nv).filter(|&i| indeg[i] == 0).collect();
+            let mut level = vec![0usize; nv];
+            let mut k = 0;
+            while k < order.len() {
+                let u = order[k];
+                k += 1;
+                for &c in &kids[u] {
+                    level[c] = level[c].max(level[u] + 1);
+                    indeg[c] -= 1;
+                    if indeg[c] == 0 {
+                        order.push(c);
+                    }
+                }
+            }
+            // (a cycle between groups would leave nodes out; keep them at
+            // their parents' level + 1 as far as known)
+            for i in 0..nv {
+                if !order.contains(&i) {
+                    order.push(i);
+                }
+            }
+            let too_deep: Vec<usize> = (1..nv).filter(|&i| level[i] >= p.max_cols).collect();
+            if !too_deep.is_empty() {
+                let keep: Vec<Vec<u32>> = (0..nv).filter(|i| !too_deep.contains(i)).map(|i| chain[i].clone()).collect();
+                chain = keep;
+                vid.clear();
+                for (i, ch) in chain.iter().enumerate() {
+                    for &g in ch {
+                        vid.insert(g, i);
+                    }
+                }
+                continue;
+            }
+            // Phase 2: values bottom-up.
+            let mut val = own.clone();
+            for &v in order.iter().rev() {
+                for &c in &kids[v] {
+                    let n = parents[c].len() as f64;
+                    val[v].0 += val[c].0 / n;
+                    val[v].1 += val[c].1 / n;
+                }
+            }
+            let mut out = Partition { nodes: Vec::new(), bands: Vec::new() };
+            for i in 0..nv {
+                out.nodes.push(PartNode { kind: PartKind::Branch(chain[i].clone()), col: level[i], value: val[i], users: parents[i].len() });
+            }
+            for &v in &order {
+                for &c in &kids[v] {
+                    let n = parents[c].len() as f64;
+                    out.bands.push((v, c, val[c].0 / n, val[c].1 / n));
+                }
+            }
+            return out;
+        }
+    }
+}

@@ -13,18 +13,7 @@
 //! real disk, not tmpfs). `report` groups duplicates and finds subsumed
 //! clauses.
 
-mod bridge;
-mod canon;
-mod dom;
-mod fanout;
-mod graph;
-mod hash;
-mod parse;
-mod permute;
-mod report;
-mod store;
-#[cfg(test)]
-mod tests;
+use lcas::{bridge, canon, fanout, graph, hash, parse, permute, report, store};
 
 use canon::{Canon, Hashing};
 use hash::hex;

@@ -131,6 +131,8 @@ impl Level {
 /// One row of `decls.tsv`, as far as the graph needs it.
 pub struct DeclRow {
     pub name: String,
+    /// `thm`, `def`, `inductive`, `axiom`, `opaque` or `quot`.
+    pub kind: String,
     /// Merge key at the `stmt` level: statement hash for theorems, content
     /// hash for definitions, none otherwise.
     pub key: Option<String>,
@@ -274,7 +276,7 @@ pub fn load(dir: &Path) -> (Vec<DeclRow>, Vec<(u32, u32)>) {
             "def" => Some(format!("c{}", f[2])),
             _ => None,
         };
-        decls.push(DeclRow { name: f[0].to_string(), key });
+        decls.push(DeclRow { name: f[0].to_string(), kind: f[1].to_string(), key });
     }
     let mut buf = Vec::new();
     File::open(dir.join("edges.bin")).expect("edges.bin (rerun scan)").read_to_end(&mut buf).unwrap();

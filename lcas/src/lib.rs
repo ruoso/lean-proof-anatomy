@@ -1,0 +1,16 @@
+//! Name-independent, content-addressed analysis of lean4export dumps.
+//! The `lcas` binary is the command-line front end; `lcas-viz` uses the
+//! graph modules directly.
+
+pub mod bridge;
+pub mod canon;
+pub mod dom;
+pub mod fanout;
+pub mod graph;
+pub mod hash;
+pub mod parse;
+pub mod permute;
+pub mod report;
+pub mod store;
+#[cfg(test)]
+mod tests;

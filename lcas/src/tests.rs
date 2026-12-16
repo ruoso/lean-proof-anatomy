@@ -699,7 +699,7 @@ mod graph_levels {
     use crate::graph::{analyse, classes, DeclRow, Level};
 
     fn rows(spec: &[(&str, Option<&str>)]) -> Vec<DeclRow> {
-        spec.iter().map(|(n, k)| DeclRow { name: n.to_string(), key: k.map(|s| s.to_string()) }).collect()
+        spec.iter().map(|(n, k)| DeclRow { name: n.to_string(), kind: String::new(), key: k.map(|s| s.to_string()) }).collect()
     }
     fn idx(d: &[DeclRow], n: &str) -> u32 {
         d.iter().position(|r| r.name == n).unwrap() as u32
@@ -907,7 +907,7 @@ fn late_equation_lemmas_do_not_fold_into_cycles() {
     use crate::graph::{classes, DeclRow, Level};
     // f; g uses f; f.eq_1 is generated later, when g's proof unfolds f, and
     // mentions g's helper. Folding it into f would give f -> g -> f.
-    let d: Vec<DeclRow> = ["f", "g", "f.eq_1"].iter().map(|n| DeclRow { name: n.to_string(), key: None }).collect();
+    let d: Vec<DeclRow> = ["f", "g", "f.eq_1"].iter().map(|n| DeclRow { name: n.to_string(), kind: String::new(), key: None }).collect();
     let (cls, n) = classes(&d, Level::Fold);
     assert_eq!(n, 3);
     assert_ne!(cls[2], cls[0]);
@@ -986,6 +986,128 @@ fn balances_match_fanout() {
             let f = d.fanout(comp[x.node as usize], &cgroup, 0);
             let big = f.children.iter().map(|c| c.closure_proj).max().unwrap_or(0);
             assert_eq!((x.total, x.biggest, x.children as usize), (f.total_proj, big, f.children.len()), "node {}", x.node);
+        }
+    }
+}
+
+mod partition {
+    use crate::fanout::{Dag, PartKind, PartParams};
+    use crate::permute::Rng;
+
+    fn params(theta: f64, collapse: f64) -> PartParams {
+        PartParams { theta, collapse, max_cols: 12, min_abs: 0.0, max_nodes: 1000, proj: false }
+    }
+
+    /// The Dag, comp ids, groups (identity) in comp ids, closure sizes in comp ids.
+    fn dag(n: usize, e: &[(u32, u32)]) -> (Dag, Vec<u32>, Vec<u32>, Vec<f64>) {
+        let (d, comp) = Dag::new(n, e, vec![1; n], vec![1; n]);
+        let mut cg = vec![0u32; n];
+        let mut sz = vec![0f64; n];
+        for v in 0..n {
+            cg[comp[v] as usize] = comp[v];
+            let mut seen = vec![false; n];
+            let mut st = vec![v as u32];
+            seen[v] = true;
+            let mut c = 0;
+            while let Some(x) = st.pop() {
+                c += 1;
+                for &(a, b) in e {
+                    if a == x && !seen[b as usize] {
+                        seen[b as usize] = true;
+                        st.push(b);
+                    }
+                }
+            }
+            sz[comp[v] as usize] = c as f64;
+        }
+        (d, comp, cg, sz)
+    }
+
+    fn node(p: &crate::fanout::Partition, c: u32) -> usize {
+        p.nodes.iter().position(|n| matches!(&n.kind, PartKind::Branch(ch) if ch.contains(&c))).unwrap()
+    }
+
+    #[test]
+    fn shared_nodes_take_bands_from_their_users() {
+        // 0 root; 1 a, 2 b; 3 x (used by a and b), 4 y (a), 5 z (b), 6 w (under x)
+        let e = [(0, 1), (0, 2), (1, 3), (2, 3), (1, 4), (2, 5), (3, 6)];
+        let (mut d, comp, cg, sz) = dag(7, &e);
+        let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &params(0.0, 2.0));
+        assert_eq!(p.nodes[0].value.0, 7.0, "the focus holds its closure");
+        let x = node(&p, comp[3]);
+        let inb: Vec<f64> = p.bands.iter().filter(|b| b.1 == x).map(|b| b.2).collect();
+        assert_eq!(inb, vec![1.0, 1.0], "x and w, half from a and half from b");
+        assert_eq!(p.nodes[x].value.0, 2.0);
+        assert_eq!(p.nodes[x].users, 2);
+        assert_eq!(p.nodes[x].col, 2);
+        assert_eq!(p.nodes[node(&p, comp[1])].value.0, 3.0, "a, y and half of x's");
+    }
+
+    #[test]
+    fn single_large_children_collapse_into_a_chain() {
+        // 0 -> 1 -> {2, 3}; 2 -> 4, 3 -> 4
+        let e = [(0, 1), (1, 2), (1, 3), (2, 4), (3, 4)];
+        let (mut d, comp, cg, sz) = dag(5, &e);
+        let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &params(0.0, 0.75));
+        assert!(matches!(&p.nodes[0].kind, PartKind::Branch(c) if c == &vec![comp[0], comp[1]]));
+        let kids: Vec<f64> = p.bands.iter().filter(|b| b.0 == 0).map(|b| b.2).collect();
+        assert_eq!(kids, vec![1.5, 1.5], "2 and 3, each with half of 4");
+    }
+
+    /// The shared x is used by a1 (under a) and by b: it sits after a1, and
+    /// its bands come from a1 and b.
+    #[test]
+    fn shared_nodes_sit_after_their_deepest_user() {
+        let e = [(0, 1), (0, 2), (1, 3), (1, 4), (3, 9), (2, 9), (4, 5), (9, 10)];
+        let (mut d, comp, cg, sz) = dag(11, &e);
+        let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &params(0.0, 2.0));
+        let x = node(&p, comp[9]);
+        let mut srcs: Vec<(usize, f64)> = p.bands.iter().filter(|b| b.1 == x).map(|b| (b.0, b.2)).collect();
+        srcs.sort_by_key(|s| s.0);
+        let mut want = vec![(node(&p, comp[3]), 1.0), (node(&p, comp[2]), 1.0)];
+        want.sort_by_key(|s| s.0);
+        assert_eq!(srcs, want);
+        assert_eq!(p.nodes[x].col, p.nodes[node(&p, comp[3])].col + 1);
+        assert_eq!(p.nodes[node(&p, comp[1])].value.0, 5.0);
+    }
+
+    /// Inflow equals value, outflow never exceeds it, and the focus holds
+    /// its whole closure, whatever is visible.
+    #[test]
+    fn conserves() {
+        let mut rng = Rng::new(11);
+        for round in 0..30 {
+            let n = 30 + rng.below(150);
+            let mut e = Vec::new();
+            for s in 1..n {
+                for _ in 0..rng.below(4) {
+                    e.push((rng.below(s) as u32, s as u32));
+                }
+            }
+            for s in 1..n.min(9) {
+                e.push((0, s as u32));
+            }
+            e.sort_unstable();
+            e.dedup();
+            let (mut d, comp, cg, sz) = dag(n, &e);
+            let theta = [0.0, 0.05, 0.2][round % 3];
+            let mut pp = params(theta, [2.0, 0.75, 0.6][round % 3]);
+            pp.max_cols = 3 + round % 5;
+            pp.max_nodes = 5 + rng.below(60);
+            let p = d.partition(comp[0], &cg, &|g| sz[g as usize], &pp);
+            assert!((p.nodes[0].value.0 - sz[comp[0] as usize]).abs() < 1e-9, "focus {} vs closure {}", p.nodes[0].value.0, sz[comp[0] as usize]);
+            for (i, node) in p.nodes.iter().enumerate() {
+                let inn: f64 = p.bands.iter().filter(|b| b.1 == i).map(|b| b.2).sum();
+                let out: f64 = p.bands.iter().filter(|b| b.0 == i).map(|b| b.2).sum();
+                if i > 0 {
+                    assert!((inn - node.value.0).abs() < 1e-9, "inflow {} != value {}", inn, node.value.0);
+                }
+                assert!(out <= node.value.0 + 1e-9);
+                assert!(node.col < pp.max_cols);
+                for b in p.bands.iter().filter(|b| b.1 == i) {
+                    assert!(p.nodes[b.0].col < node.col, "bands go right");
+                }
+            }
         }
     }
 }
