@@ -11,11 +11,11 @@
 
 Everything is counted in **nodes**. A node is one piece of content: a theorem's canonical statement, or a definition's content, however many names it was declared under. Names are only labels (see [the technique](#1-the-content-graph)).
 
-It was built to study the machine-generated Lean proof of the Riemann Hypothesis (Levent Alpöge with Claude) in its human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)). That proof is 216,571 declarations including Mathlib. They are 189,547 distinct nodes, of which 39,015 are project code and 25,727 have a hand-written project name. Nothing in the viewer is specific to that proof.
+It was built to study the machine-generated Lean proof of the Riemann Hypothesis (Levent Alpöge with Claude). The screenshots and figures below are from the community-maintained version, [leanprover-community/riemann-hypothesis](https://github.com/leanprover-community/riemann-hypothesis) `main` at `77e12824` (16 December 2026), which began as the human-readable edition ([lsernau/grh-lean](https://github.com/lsernau/grh-lean)). That proof is 254,226 declarations including its libraries. They are 223,112 distinct nodes, of which 40,009 are project code and 27,601 have a hand-written project name. Nothing in the viewer is specific to that proof.
 
 ![The flow view at the root of the proof](docs/img/flow.png)
 
-*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (28,028 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 2 users.*
+*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (30,626 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Data.adjoint_glue_goodLift` appears once, with a band from each of its 2 users.*
 
 The docs that come with the proof give its logical skeleton: Theorems A, B, C, then `star_inequality`, then `grh`. This tool adds what the docs can't state:
 - **sizes**;
@@ -23,9 +23,9 @@ The docs that come with the proof give its logical skeleton: Theorems A, B, C, t
 - **where the forks are**.
 
 For example:
-- **The lower bound (Theorem C) is most of the proof.** Under `star_inequality`, `integral_forms_long` brings 17,765 project nodes that nothing else needs. Theorem B brings 560 and Theorem A 75. Everything else is shared.
-- **The two halves of the lower bound meet at one lemma,** `exists_hasSmallRatios_heightLe_liftDeterminant_div`. It is the most balanced node in the proof: its two children bring 12,628 (Congruences) and 7,722 (OneLift) nodes of their own.
-- **A, B and C share about 16,500 nodes through a definition.** `Data.normalizedPoincare` is defined through `projectedPoincare` and `scaledInclusion` from `seesawConst := (seesaw_identity …).choose` (`New/Reduction/ShortAndEnough.lean`), which pulls the whole seesaw proof into the definition.
+- **The lower bound (Theorem C) is most of the proof.** Under `star_inequality`, `integral_forms_long` brings 19,129 project nodes that nothing else needs. Theorem B brings 607 and Theorem A 77. Everything else is shared.
+- **The two halves of the lower bound meet at one lemma,** `exists_hasSmallRatios_heightLe_liftDeterminant_div`. It is the most balanced node in the proof: its two children bring 13,828 (Congruences) and 7,900 (OneLift) nodes of their own.
+- **A, B and C share about 14,200 nodes through a definition.** `Data.normalizedPoincare` is defined through `projectedPoincare` and `scaledInclusion` from `seesawConst := (seesaw_identity …).choose` (`New/Reduction/ShortAndEnough.lean`), which pulls the whole seesaw proof into the definition.
 
 ## Views
 
@@ -47,7 +47,7 @@ Each row's small colour chip and grey text give its source folder.
 
 ![Split view at the fork](docs/img/split-fork.png)
 
-*The fork: 20,352 of 33,508 project nodes are exclusive to one child. The proof genuinely splits in two here, unlike at `star_inequality` above, where most of the closure is shared.*
+*The fork: 21,730 of 34,739 project nodes are exclusive to one child. The proof genuinely splits in two here, unlike at `star_inequality` above, where most of the closure is shared.*
 
 ### Overview: the dominator tree
 
@@ -70,7 +70,7 @@ The Flow view treats the focus as a fresh starting point and lays out everything
 
 ![The balance ranking, filtered to the Congruences folder](docs/img/ranking.png)
 
-The Ranking view lists every project node with a hand-written name by **balance**: its project closure minus that of its largest child. A high balance means the node needs a lot beyond its biggest part, i.e. it really combines things. A thin wrapper around one lemma scores 0. The filter matches names and folder paths; above it is filtered to `Congruences`, which has 1,684 such nodes.
+The Ranking view lists every project node with a hand-written name by **balance**: its project closure minus that of its largest child. A high balance means the node needs a lot beyond its biggest part, i.e. it really combines things. A thin wrapper around one lemma scores 0. The filter matches names and folder paths; above it is filtered to `Congruences`, which has 1,868 such nodes.
 
 ### Everywhere
 
@@ -100,7 +100,7 @@ The viewer doesn't work on declarations but on **content nodes** (`lcas::nodes`)
 - a theorem is its canonical statement;
 - anything else is its content hash.
 
-Declarations with the same content are one node. A node's edges are those of its first declaration, so the graph is acyclic and node order is a topological order: 189,547 nodes and 9.1 million edges here. Every algorithm below relies on that order.
+Declarations with the same content are one node. A node's edges are those of its first declaration, so the graph is acyclic and node order is a topological order: 223,112 nodes and 11.1 million edges here. Every algorithm below relies on that order.
 
 Lean's generated declarations (`foo.eq_1`, `foo.match_2`, `foo._proof_3`, …) are nodes like any other. They are not attributed to an owner by name, since Lean shares one helper between several definitions when their contents agree.
 
@@ -138,7 +138,7 @@ The same pass keeps every closure, in a **closure index** (`closure.idx`). It is
 
 A finer level is read only where the coarser one has something. Closures cluster by id: a non-empty word has 39 of its 64 bits set on average. So the index is 476 MB for this proof, and 5.6 GB for the original machine-written export, whose dense matrix would be 161 GB. A node whose closure in a region equals a single child's shares that child's row.
 
-The sizes are saved as `closure.bin` and the index next to it, in the output directory. `lcas balance` writes both, and the viewer loads them, or builds and saves them on first start. Building takes about 3 s for this proof, and 38 s for the original (1.1 million nodes, 99 million edges). The flow view uses the sizes to decide which nodes are large enough to show. The flow itself still walks the graph: it gives a hidden node to every visible node with a path to it that avoids other visible nodes, and paths are not a function of closures.
+The sizes are saved as `closure.bin` and the index next to it, in the output directory. `lcas balance` writes both, and the viewer loads them, or builds and saves them on first start. Building takes about 3 s for this proof, and 38 s for the original (1.1 million nodes, 99 million edges). The flow view uses the sizes to decide which nodes are large enough to show, and the index to give each hidden node to its owners (below).
 
 ### 5. The flow layout: levels first, then bands
 
@@ -154,7 +154,7 @@ The flow diagram is computed in two phases.
    - The band v → c carries V(c) / users(c).
    - By induction, every node's inflow equals its value and the focus holds exactly its whole closure. Tests check this on random graphs.
 
-This takes about 0.1 s for this proof, and 0.5 s at the root of the original machine-written one (1.1 million nodes). The earlier rule gave a hidden node to every visible node with a path to it avoiding other visible nodes. That depended on incidental edges: at this proof's root it moved half of the hidden mass, and it couldn't be computed from closures. Tests check that adding edges already implied by other paths changes nothing.
+This takes about 0.1 s for this proof, and 0.5 s at the root of the original machine-written one (1.1 million nodes). The earlier rule gave a hidden node to every visible node with a path to it avoiding other visible nodes. That depended on incidental edges: at the root of the readable edition it moved half of the hidden mass, and it couldn't be computed from closures. Tests check that adding edges already implied by other paths changes nothing.
 
 ### 6. Folder colours at any depth
 
@@ -252,7 +252,7 @@ lcas-viz OUTDIR --project New. --src SRC --shots lcas-viz/docs/img --script-file
   - A flow node's *height* is its own hidden part plus shares of the nodes it uses, so it equals the closure only for the focus.
   
   Each view states which one it uses, and tooltips repeat it.
-- **Counts include generated nodes.** The 39,005 project nodes under the root include Lean's generated ones, which appear as children in their own right (e.g. `Data.denominatorBudget.eq_1`). 25,727 project nodes have a hand-written name.
+- **Counts include generated nodes.** The 40,004 project nodes under the root include Lean's generated ones, which appear as children in their own right (e.g. `Data.denominatorBudget.eq_1`). 27,601 project nodes have a hand-written name.
 - **Definitions carry proofs.** A `def` built with `.choose` from a theorem depends on that theorem's whole proof. It then looks like a large shared definition, as `normalizedPoincare` does.
-- **Source locations come from a text scan** of the Lean files, which finds 23,303 hand-written declarations. A node is placed by its shown name, then by its other names. The rest, mostly generated, take the most common folder among their users.
+- **Source locations come from a text scan** of the Lean files, which finds 25,058 hand-written declarations. A node is placed by its shown name, then by its other names. The rest, mostly generated, take the most common folder among their users.
 - **Balance is not a reading order.** It points to where the proof combines independent pieces, not to where to start reading.

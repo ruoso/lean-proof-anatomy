@@ -7,7 +7,7 @@ theme light
 view flow
 focus riemannHypothesis
 shot flow
-hover 300 780
+hover 300 640
 shot flow-band
 hover 1490 940
 
