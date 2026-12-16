@@ -1760,6 +1760,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui_extras",
+ "egui_system_font_provider",
  "lcas",
  "png",
  "rustc-hash 2.1.5",

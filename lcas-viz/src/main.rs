@@ -5,6 +5,8 @@
 //! OUTDIR is an `lcas scan` output directory (decls.tsv, edges.bin).
 
 mod folders;
+mod headless;
+mod raster;
 mod model;
 mod script;
 mod source;
@@ -1274,6 +1276,11 @@ fn main() -> eframe::Result {
         busy: false,
         script: shots.map(|(dir, cmds)| script::Runner::new(dir, cmds)),
     };
+    if app.script.is_some() {
+        // scripted runs never open a window
+        headless::run(app);
+        return Ok(());
+    }
     let opts = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_inner_size([1500.0, 950.0]).with_title("lcas-viz"), ..Default::default() };
     eframe::run_native(
         "lcas-viz",

@@ -1,12 +1,11 @@
 //! Scripted runs: drive the viewer through views and settings and save a PNG
-//! of the window at each `shot`, then quit. Coordinates are in screenshot
-//! pixels.
+//! at each `shot`, then quit. Runs headless (see `headless.rs`): nothing is
+//! shown on screen. Coordinates are in screenshot pixels.
 
 use crate::{App, View};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 pub const HELP: &str = "script commands (separated by ';' or newlines; '#' starts a comment):
   view split|overview|flow|ranking     switch view
@@ -16,7 +15,7 @@ pub const HELP: &str = "script commands (separated by ';' or newlines; '#' start
   theme light|dark    proj on|off      sort closure|exclusive    overlap open|closed
   theta PCT   collapse PCT   cols N   maxnodes N                  flow settings
   colour folder|balance                colour mode of overview and flow
-  size W H                             resize the window (points)
+  size W H                             set the canvas size (default 1500 950)
   hover X Y   click X Y   rclick X Y   dblclick X Y   move the pointer / click (pixels)
   wait N                               let N frames pass
   shot NAME                            when the view is computed, save DIR/NAME.png
@@ -26,7 +25,11 @@ pub struct Runner {
     dir: PathBuf,
     cmds: VecDeque<String>,
     wait: u32,
-    shot: Option<(String, Arc<Mutex<Option<Arc<egui::ColorImage>>>>)>,
+    /// For the render loop: a shot to save after this frame, a new canvas
+    /// size, and whether the script has finished.
+    pub want_shot: Option<PathBuf>,
+    pub want_size: Option<egui::Vec2>,
+    pub done: bool,
     events: Vec<egui::Event>,
     ppp: f32,
     started: bool,
@@ -39,7 +42,7 @@ impl Runner {
             .map(|l| l.split('#').next().unwrap().trim().to_string())
             .filter(|l| !l.is_empty())
             .collect();
-        Runner { dir, cmds, wait: 0, shot: None, events: Vec::new(), ppp: 1.0, started: false }
+        Runner { dir, cmds, wait: 0, want_shot: None, want_size: None, done: false, events: Vec::new(), ppp: 1.0, started: false }
     }
 
     pub fn take_events(&mut self) -> Vec<egui::Event> {
@@ -62,28 +65,20 @@ impl Runner {
 
     pub fn step(&mut self, app: &mut App, ctx: &egui::Context, busy: bool) {
         self.ppp = ctx.pixels_per_point();
-        ctx.request_repaint();
         if !self.started {
-            // a few frames for the window to settle
+            // a few frames for layout to settle
             self.started = true;
             self.wait = 5;
         }
-        if let Some((name, slot)) = &self.shot {
-            let img = slot.lock().unwrap().take();
-            if let Some(img) = img {
-                let path = self.dir.join(format!("{name}.png"));
-                save_png(&path, &img);
-                eprintln!("shot {} ({}x{})", path.display(), img.width(), img.height());
-                self.shot = None;
-            }
-            return;
+        if self.want_shot.is_some() {
+            return; // the render loop saves it after this frame
         }
         if self.wait > 0 {
             self.wait -= 1;
             return;
         }
         let Some(line) = self.cmds.pop_front() else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            self.done = true;
             return;
         };
         let w: Vec<&str> = line.split_whitespace().collect();
@@ -135,8 +130,8 @@ impl Runner {
             "maxnodes" => app.flow_max = arg(1).parse().unwrap(),
             "size" => {
                 let (x, y): (f32, f32) = (arg(1).parse().unwrap(), arg(2).parse().unwrap());
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(x, y)));
-                self.wait = 10;
+                self.want_size = Some(egui::vec2(x, y));
+                self.wait = 3;
                 return;
             }
             "hover" => {
@@ -158,14 +153,7 @@ impl Runner {
                     self.cmds.push_front(line);
                     return;
                 }
-                let slot = Arc::new(Mutex::new(None));
-                let s2 = slot.clone();
-                let c2 = ctx.clone();
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |img| {
-                    *s2.lock().unwrap() = Some(img);
-                    c2.request_repaint();
-                })));
-                self.shot = Some((arg(1).to_string(), slot));
+                self.want_shot = Some(self.dir.join(format!("{}.png", arg(1))));
                 return;
             }
             c => panic!("unknown script command '{c}'\n{HELP}"),
@@ -184,12 +172,11 @@ fn find(app: &App, name: &str) -> u32 {
         .unwrap_or_else(|| panic!("no declaration named {name}")) as u32
 }
 
-fn save_png(path: &std::path::Path, img: &egui::ColorImage) {
+pub fn save_png(path: &std::path::Path, w: usize, h: usize, rgba: &[u8]) {
     let f = std::fs::File::create(path).expect("create png");
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), img.width() as u32, img.height() as u32);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w as u32, h as u32);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().expect("png header");
-    let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
-    wr.write_image_data(&bytes).expect("png data");
+    wr.write_image_data(rgba).expect("png data");
 }
