@@ -100,8 +100,8 @@ impl<W: Write> Emitter<W> {
         Emitter {
             w,
             next_name: st.n_names() as u32,
-            next_level: st.levels.len() as u32,
-            next_expr: st.n_exprs as u32,
+            next_level: st.n_levels() as u32,
+            next_expr: st.n_exprs() as u32,
             root: None,
             bvars: FxHashMap::default(),
             params: FxHashMap::default(),

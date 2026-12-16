@@ -106,8 +106,7 @@ impl Tc {
             }
             Sort(l) => self.st.push(K::Sort, *l, 0, 0),
             Nat(n) => {
-                let li = self.st.lit_hash.len() as u32;
-                self.st.lit_hash.push(crate::hash::Hasher::new(b"nat").bytes(n.to_string().as_bytes()).done());
+                let li = self.st.push_lit(crate::hash::Hasher::new(b"nat").bytes(n.to_string().as_bytes()).done());
                 self.st.push(K::NatLit, li, 0, 0)
             }
         }
@@ -373,7 +372,8 @@ fn components_ties_are_counted() {
 #[test]
 fn clauses_split_conjunctions() {
     let mut t = Tc::new();
-    t.h.and_name = t.name("And");
+    let and = t.name("And");
+    t.h.set_and_name(and);
     let p = |x: T| app("P", vec![x]);
     let q = |x: T| app("Q", vec![x]);
     let (_, both, clauses) = t.thm("both", &[("a", nat())], app("And", vec![p(v("a")), q(v("a"))]));
@@ -388,7 +388,8 @@ fn clauses_split_conjunctions() {
 #[test]
 fn clauses_binders_of_sibling_conjuncts_become_components() {
     let mut t = Tc::new();
-    t.h.and_name = t.name("And");
+    let and = t.name("And");
+    t.h.set_and_name(and);
     let p = |x: T| app("P", vec![x]);
     let (_, _, clauses) = t.thm("pair", &[("a", nat()), ("b", nat())], app("And", vec![p(v("a")), p(v("b"))]));
     // Each clause numbers its own variable; the other is a dead component.
@@ -609,10 +610,7 @@ mod fragments {
     fn mark_prop(t: &mut Tc, names: &[&str]) {
         for n in names {
             let id = t.name(n) as usize;
-            if id >= t.h.prop.len() {
-                t.h.prop.resize(id + 1, false);
-            }
-            t.h.prop[id] = true;
+            t.h.sh.prop.set(id, true);
         }
     }
 

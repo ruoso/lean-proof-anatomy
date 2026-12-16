@@ -112,7 +112,7 @@ fn json_str(s: &[u8], p: usize) -> Vec<u8> {
     }
 }
 
-pub fn parse_line(st: &mut Store, s: &[u8]) -> Rec_ {
+pub fn parse_line(st: &Store, s: &[u8]) -> Rec_ {
     let s = s.strip_suffix(b"\n").unwrap_or(s);
     if s.len() < 3 || s[0] != b'{' || s[1] != b'"' {
         panic!("bad line: {}", String::from_utf8_lossy(&s[..s.len().min(200)]));
@@ -135,8 +135,7 @@ pub fn parse_line(st: &mut Store, s: &[u8]) -> Rec_ {
             let p = find(s, key).unwrap() + key.len();
             let v = json_str(s, p);
             let h = Hasher::new(if nat { b"nat" } else { b"str" }).bytes(&v).done();
-            let li = st.lit_hash.len() as u32;
-            st.lit_hash.push(h);
+            let li = st.push_lit(h);
             st.set_expr(id, if nat { K::NatLit } else { K::StrLit }, li, 0, 0);
         } else if rest.starts_with(b"mdata\"") {
             // The wrapped expression is the last "expr": key on the line.

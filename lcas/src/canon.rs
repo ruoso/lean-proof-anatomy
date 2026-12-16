@@ -19,8 +19,10 @@
 
 use crate::hash::{Hasher, H};
 use crate::parse::{Decl, DeclKind};
-use crate::store::{Level, Store, K};
+use crate::store::{Arena, Level, Store, K};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tok {
@@ -98,30 +100,58 @@ pub fn head_const(st: &Store, mut e: u32) -> u32 {
     }
 }
 
-pub struct Hashing {
+/// What every declaration's hashing needs from the declarations before it.
+/// One writer (the thread that declares); forks on other threads read it.
+#[derive(Default)]
+pub struct Shared {
     /// Content hash per name id (0 = not declared yet).
-    pub content: Vec<H>,
+    pub content: Arena<H>,
+    /// Per name id: the declaration's type ends in `Prop`.
+    pub prop: Arena<bool>,
+    /// Name id of `And`, once declared (u32::MAX before).
+    pub and_name: AtomicU32,
+}
+
+pub struct Hashing {
+    pub sh: Arc<Shared>,
     /// Names of the inductive block being hashed (self references).
     self_names: FxHashSet<u32>,
     lps: Vec<u32>,
     l0_memo: FxHashMap<u32, H>,
     lvl_memo: FxHashMap<u32, H>,
-    pub and_name: u32,
-    /// Per name id: the declaration's type ends in `Prop`.
-    pub prop: Vec<bool>,
     pub unknown_refs: u64,
 }
 
 impl Hashing {
     pub fn new() -> Hashing {
         Hashing {
-            content: Vec::new(),
+            sh: Arc::new(Shared { and_name: AtomicU32::new(u32::MAX), ..Default::default() }),
             self_names: FxHashSet::default(),
             lps: Vec::new(),
             l0_memo: FxHashMap::default(),
             lvl_memo: FxHashMap::default(),
-            and_name: u32::MAX,
-            prop: Vec::new(),
+            unknown_refs: 0,
+        }
+    }
+
+    pub fn and_name(&self) -> u32 {
+        self.sh.and_name.load(Ordering::Relaxed)
+    }
+    pub fn set_and_name(&self, n: u32) {
+        self.sh.and_name.store(n, Ordering::Relaxed);
+    }
+
+    /// A worker's view: the declared content hashes and `Prop` flags so far
+    /// (shared, not copied) and its own memo tables. Canonical statements and
+    /// fragments of declarations already declared can be computed on forks in
+    /// parallel; drop the forks before declaring more.
+    pub fn fork(&self) -> Hashing {
+        Hashing {
+            sh: Arc::clone(&self.sh),
+            self_names: FxHashSet::default(),
+            lps: Vec::new(),
+            l0_memo: FxHashMap::default(),
+            lvl_memo: FxHashMap::default(),
             unknown_refs: 0,
         }
     }
@@ -148,8 +178,9 @@ impl Hashing {
 
     pub fn content_of(&mut self, st: &Store, name: u32) -> H {
         let i = name as usize;
-        if i < self.content.len() && self.content[i] != 0 {
-            return self.content[i];
+        let c = self.sh.content.get(i);
+        if c != 0 {
+            return c;
         }
         if self.self_names.contains(&name) {
             return Hasher::new(b"self").bytes(st.name(name).as_bytes()).done();
@@ -159,18 +190,14 @@ impl Hashing {
     }
 
     fn set_content(&mut self, name: u32, h: H) {
-        let i = name as usize;
-        if i >= self.content.len() {
-            self.content.resize(i + 1, 0);
-        }
-        self.content[i] = h;
+        self.sh.content.set(name as usize, h);
     }
 
     pub fn level(&mut self, st: &Store, l: u32) -> H {
         if let Some(&h) = self.lvl_memo.get(&l) {
             return h;
         }
-        let h = match st.levels[l as usize] {
+        let h = match st.level(l) {
             Level::Zero => Hasher::new(b"l0").done(),
             Level::Succ(x) => {
                 let hx = self.level(st, x);
@@ -206,7 +233,7 @@ impl Hashing {
             }
             K::Const => {
                 let c = self.content_of(st, st.a(e));
-                let ls: Vec<H> = st.const_levels(e).to_vec().into_iter().map(|l| self.level(st, l)).collect();
+                let ls: Vec<H> = st.const_levels(e).into_iter().map(|l| self.level(st, l)).collect();
                 Hasher::new(b"co").h(c).hs(&ls).done()
             }
             K::App => {
@@ -221,7 +248,7 @@ impl Hashing {
                 let (t, v, b) = (self.l0(st, st.a(e)), self.l0(st, st.b(e)), self.l0(st, st.c(e)));
                 Hasher::new(b"le").h(t).h(v).h(b).done()
             }
-            K::NatLit | K::StrLit => st.lit_hash[st.a(e) as usize],
+            K::NatLit | K::StrLit => st.lit(st.a(e)),
             K::Proj => {
                 let tn = self.content_of(st, st.a(e));
                 let s = self.l0(st, st.c(e));
@@ -305,9 +332,9 @@ impl Hashing {
                 }
                 self.self_names.clear();
                 if st.name(d.name) == "And" {
-                    self.and_name = d.name;
+                    self.set_and_name(d.name);
                 }
-                self.content[d.name as usize]
+                self.sh.content.get(d.name as usize)
             }
         }
     }
@@ -330,7 +357,8 @@ impl Hashing {
     pub fn conjuncts(&self, st: &Store, e: u32, out: &mut Vec<u32>) {
                 let mut args = Vec::new();
         let head = st.app_spine(e, &mut args);
-        if self.and_name != u32::MAX && st.kind(head) == K::Const && st.a(head) == self.and_name && args.len() == 2 {
+        let and = self.and_name();
+        if and != u32::MAX && st.kind(head) == K::Const && st.a(head) == and && args.len() == 2 {
             let (x, y) = (args[0], args[1]);
             self.conjuncts(st, x, out);
             self.conjuncts(st, y, out);
@@ -583,17 +611,13 @@ impl Hashing {
     }
 
     fn set_prop(&mut self, name: u32, p: bool) {
-        let i = name as usize;
-        if i >= self.prop.len() {
-            self.prop.resize(i + 1, false);
-        }
-        self.prop[i] = p;
+        self.sh.prop.set(name as usize, p);
     }
 
     /// Does a declaration type `∀ xs, Sort u` have `u = 0`?
     fn ends_in_prop(&self, st: &Store, ty: u32) -> bool {
         let (_, c) = self.telescope(st, ty);
-        st.kind(c) == K::Sort && matches!(st.levels[st.a(c) as usize], Level::Zero)
+        st.kind(c) == K::Sort && matches!(st.level(st.a(c)), Level::Zero)
     }
 
     /// Is `t` (a claim's type) a proposition? Its head constant, under any
@@ -602,7 +626,7 @@ impl Hashing {
         let (_, c) = self.telescope(st, t);
         let mut args = Vec::new();
         let head = st.app_spine(c, &mut args);
-        st.kind(head) == K::Const && self.prop.get(st.a(head) as usize).copied().unwrap_or(false)
+        st.kind(head) == K::Const && self.sh.prop.get(st.a(head) as usize)
     }
 
     /// Intermediate claims inside a proof term: the type of every `let` and

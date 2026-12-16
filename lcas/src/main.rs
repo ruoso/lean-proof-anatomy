@@ -1,6 +1,6 @@
 //! lcas: a content-addressed view of a Lean proof export.
 //!
-//!   zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR [--selftest-every N]
+//!   zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR [--selftest-every N] [--fragments] [--jobs N]
 //!   lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 //!   lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...
@@ -26,7 +26,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--level L] [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N]"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--level name|fold|stmt] [--root NAME] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--level L] [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N]"
     );
     std::process::exit(2)
 }
@@ -139,17 +139,90 @@ fn clause_row(w: &mut impl Write, name: &str, idx: &str, c: &Canon) {
     writeln!(w, "{}\t{}\t{}\t{}", name, idx, hex(c.key), comps.join(",")).unwrap();
 }
 
+/// Declarations in flight between the parser and the writer at most: this
+/// bounds the memory the reorder buffer can take while one large proof holds
+/// up the output order.
+const WINDOW: usize = 1 << 16;
+/// Capacity of the job and result channels.
+const CHANNEL: usize = 4096;
+
+/// A declaration on its way to the writer: a finished row, or a theorem whose
+/// canonical statement and fragments a worker computes.
+enum Item {
+    Row(String),
+    Thm { name: String, content: hash::H, d: parse::Decl },
+}
+
+/// What one declaration contributes to the outputs.
+struct ThmOut {
+    row: String,
+    clauses: Vec<u8>,
+    frags: Vec<u8>,
+    tie: bool,
+    n_frags: u64,
+    skipped: u64,
+}
+
+#[derive(Default)]
+struct Totals {
+    ties: u64,
+    frags: u64,
+    skipped: u64,
+}
+
+fn thm_out(st: &Store, h: &mut Hashing, name: &str, content: hash::H, d: &parse::Decl, fragments: bool) -> ThmOut {
+    let (whole, clauses) = h.statement(st, d);
+    let ties = whole.ties + clauses.iter().map(|c| c.ties).sum::<u32>();
+    let roles: Vec<String> = whole.roles.iter().map(|r| r.str()).collect();
+    let row = format!(
+        "{}\tthm\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        name,
+        hex(content),
+        hex(whole.stmt),
+        hex(whole.key),
+        whole.roles.len(),
+        whole.n_num,
+        whole.comps.len(),
+        clauses.len().max(1),
+        ties,
+        roles.join(",")
+    );
+    let mut cl = Vec::new();
+    if clauses.is_empty() {
+        clause_row(&mut cl, name, "-", &whole);
+    } else {
+        for (i, c) in clauses.iter().enumerate() {
+            clause_row(&mut cl, name, &i.to_string(), c);
+        }
+    }
+    let (mut fr, mut n_frags, mut skipped) = (Vec::new(), 0, 0);
+    if fragments {
+        let mut frags = Vec::new();
+        skipped = h.fragments(st, d, 256, &mut frags) as u64;
+        for f in &frags {
+            let comps: Vec<String> = f.canon.comps.iter().map(|&x| hex(x)).collect();
+            let via = if f.via == u32::MAX { "-".to_string() } else { st.name(f.via) };
+            writeln!(fr, "{}\t{}\t{}\t{}\t{}\t{}", name, f.kind as char, f.depth, hex(f.canon.key), comps.join(","), via).unwrap();
+        }
+        n_frags = frags.len() as u64;
+    }
+    ThmOut { row, clauses: cl, frags: fr, tie: ties > 0, n_frags, skipped }
+}
+
 fn scan(args: &[String]) {
     let mut pos = Vec::new();
     let mut cap: usize = 1 << 31;
     let mut selftest: usize = 0;
     let mut fragments = false;
+    // leave room for the parser, the writer and the decompressor
+    let mut jobs = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2).clamp(1, 16);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--cap" => cap = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--selftest-every" => selftest = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             "--fragments" => fragments = true,
+            "--jobs" => jobs = it.next().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or_else(|| usage()),
             _ => pos.push(PathBuf::from(a)),
         }
     }
@@ -161,7 +234,7 @@ fn scan(args: &[String]) {
     std::fs::create_dir_all(out).unwrap();
     let t0 = Instant::now();
 
-    let mut st = Store::new(work, cap);
+    let st = Store::new(work, cap);
     let mut h = Hashing::new();
     let mut refs = graph::Refs::new(work, out, cap);
     let mut targets: Vec<u32> = Vec::new();
@@ -176,102 +249,140 @@ fn scan(args: &[String]) {
     } else {
         None
     };
-    let (mut n_frags, mut n_frag_skipped) = (0u64, 0u64);
-    let mut frags = Vec::new();
 
     let mut rng = permute::Rng::new(0x9E3779B97F4A7C15);
-    let (mut n_lines, mut n_decls, mut n_thms, mut n_ties) = (0u64, 0u64, 0u64, 0u64);
+    let (mut n_lines, mut n_decls, mut n_thms) = (0u64, 0u64, 0u64);
     let (mut st_same, mut st_ident, mut st_bad) = (0u64, 0u64, 0u64);
-    let stdin = std::io::stdin();
-    let mut rd = BufReader::with_capacity(1 << 24, stdin.lock());
-    let mut line = Vec::with_capacity(1 << 16);
-    loop {
-        line.clear();
-        if rd.read_until(b'\n', &mut line).unwrap() == 0 {
-            break;
-        }
-        n_lines += 1;
-        if n_lines % 50_000_000 == 0 {
-            eprintln!("lines {} decls {} ({:.0?})", n_lines, n_decls, t0.elapsed());
-        }
-        let Rec_::Decl(d) = parse_line(&mut st, &line) else { continue };
-        n_decls += 1;
-        let content = h.declare(&st, &d);
-        {
-            let idx = (n_decls - 1) as u32;
-            refs.declare(&d.all_names(), idx);
-            let mut roots = vec![d.ty];
-            roots.extend(d.value);
-            roots.extend(d.types.iter().map(|t| t.ty));
-            roots.extend(d.ctors.iter().map(|c| c.ty));
-            refs.collect(&st, &roots, idx, &mut targets);
-            refs.write(idx, &targets);
-        }
-        let name = st.name(d.name);
-        if d.kind != DeclKind::Thm {
-            writeln!(fd, "{}\t{}\t{}\t-\t-\t-\t-\t-\t-\t-\t-", name, d.kind.str(), hex(content)).unwrap();
-            continue;
-        }
-        n_thms += 1;
-        let (whole, clauses) = h.statement(&st, &d);
-        let ties = whole.ties + clauses.iter().map(|c| c.ties).sum::<u32>();
-        n_ties += (ties > 0) as u64;
-        let roles: Vec<String> = whole.roles.iter().map(|r| r.str()).collect();
-        writeln!(
-            fd,
-            "{}\tthm\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            name,
-            hex(content),
-            hex(whole.stmt),
-            hex(whole.key),
-            whole.roles.len(),
-            whole.n_num,
-            whole.comps.len(),
-            clauses.len().max(1),
-            ties,
-            roles.join(",")
-        )
-        .unwrap();
-        if clauses.is_empty() {
-            clause_row(&mut fc, &name, "-", &whole);
-        } else {
-            for (i, c) in clauses.iter().enumerate() {
-                clause_row(&mut fc, &name, &i.to_string(), c);
+
+    // Pipeline: this thread parses, hashes content, writes edges and runs the
+    // self-check, in export order; `jobs` workers canonicalise theorems;
+    // the writer restores export order and writes the rows. The store and
+    // the content hashes are append-only and written only here, and a worker
+    // only reads what was written before its declaration was sent.
+    let (job_tx, job_rx) = crossbeam_channel::bounded::<(u64, Item)>(CHANNEL);
+    let (res_tx, res_rx) = crossbeam_channel::bounded::<(u64, Result<String, ThmOut>)>(CHANNEL);
+    let (credit_tx, credit_rx) = crossbeam_channel::bounded::<()>(WINDOW);
+    for _ in 0..WINDOW {
+        credit_tx.send(()).unwrap();
+    }
+    let st_ref = &st;
+    let forks: Vec<Hashing> = (0..jobs).map(|_| h.fork()).collect();
+    let (tot, unknown) = std::thread::scope(|s| {
+        let workers: Vec<_> = forks
+            .into_iter()
+            .map(|mut w| {
+                let (job_rx, res_tx) = (job_rx.clone(), res_tx.clone());
+                std::thread::Builder::new()
+                    .stack_size(1 << 32) // deep terms are hashed recursively
+                    .spawn_scoped(s, move || {
+                        for (seq, it) in job_rx.iter() {
+                            let r = match it {
+                                Item::Row(r) => Ok(r),
+                                Item::Thm { name, content, d } => Err(thm_out(st_ref, &mut w, &name, content, &d, fragments)),
+                            };
+                            res_tx.send((seq, r)).expect("writer gone");
+                        }
+                        w.unknown_refs
+                    })
+                    .expect("spawn worker")
+            })
+            .collect();
+        drop((job_rx, res_tx));
+        let writer = s.spawn(move || {
+            let mut tot = Totals::default();
+            let mut pending: std::collections::HashMap<u64, Result<String, ThmOut>> = Default::default();
+            let mut next = 0u64;
+            for (seq, r) in res_rx.iter() {
+                pending.insert(seq, r);
+                while let Some(r) = pending.remove(&next) {
+                    match r {
+                        Ok(row) => fd.write_all(row.as_bytes()).unwrap(),
+                        Err(o) => {
+                            fd.write_all(o.row.as_bytes()).unwrap();
+                            fc.write_all(&o.clauses).unwrap();
+                            if let Some(w) = ff.as_mut() {
+                                w.write_all(&o.frags).unwrap();
+                            }
+                            tot.ties += o.tie as u64;
+                            tot.frags += o.n_frags;
+                            tot.skipped += o.skipped;
+                        }
+                    }
+                    next += 1;
+                    let _ = credit_tx.send(());
+                }
             }
-        }
-        if let Some(w) = ff.as_mut() {
-            frags.clear();
-            n_frag_skipped += h.fragments(&st, &d, 256, &mut frags) as u64;
-            for f in &frags {
-                let comps: Vec<String> = f.canon.comps.iter().map(|&x| hex(x)).collect();
-                let via = if f.via == u32::MAX { "-".to_string() } else { st.name(f.via) };
-                writeln!(w, "{}\t{}\t{}\t{}\t{}\t{}", name, f.kind as char, f.depth, hex(f.canon.key), comps.join(","), via).unwrap();
+            assert!(pending.is_empty(), "declarations lost in the pipeline");
+            fd.flush().unwrap();
+            fc.flush().unwrap();
+            if let Some(w) = ff.as_mut() {
+                w.flush().unwrap();
             }
-            n_frags += frags.len() as u64;
-        }
-        if selftest > 0 && n_thms % selftest as u64 == 0 {
-            match permute::check(&mut st, &mut h, d.ty, &d.level_params, &mut rng) {
-                permute::Outcome::Same => st_same += 1,
-                permute::Outcome::Identity => st_ident += 1,
-                permute::Outcome::Mismatch(m) => {
-                    st_bad += 1;
-                    if st_bad <= 20 {
-                        eprintln!("SELFTEST MISMATCH {}: {}", name, m);
+            tot
+        });
+
+        let mut seq = 0u64;
+        let mut send = |it: Item| {
+            credit_rx.recv().expect("writer gone");
+            job_tx.send((seq, it)).expect("workers gone");
+            seq += 1;
+        };
+        let stdin = std::io::stdin();
+        let mut rd = BufReader::with_capacity(1 << 24, stdin.lock());
+        let mut line = Vec::with_capacity(1 << 16);
+        loop {
+            line.clear();
+            if rd.read_until(b'\n', &mut line).unwrap() == 0 {
+                break;
+            }
+            n_lines += 1;
+            if n_lines % 50_000_000 == 0 {
+                eprintln!("lines {} decls {} ({:.0?})", n_lines, n_decls, t0.elapsed());
+            }
+            let Rec_::Decl(d) = parse_line(st_ref, &line) else { continue };
+            n_decls += 1;
+            let content = h.declare(st_ref, &d);
+            {
+                let idx = (n_decls - 1) as u32;
+                refs.declare(&d.all_names(), idx);
+                let mut roots = vec![d.ty];
+                roots.extend(d.value);
+                roots.extend(d.types.iter().map(|t| t.ty));
+                roots.extend(d.ctors.iter().map(|c| c.ty));
+                refs.collect(st_ref, &roots, idx, &mut targets);
+                refs.write(idx, &targets);
+            }
+            let name = st_ref.name(d.name);
+            if d.kind != DeclKind::Thm {
+                send(Item::Row(format!("{}\t{}\t{}\t-\t-\t-\t-\t-\t-\t-\t-\n", name, d.kind.str(), hex(content))));
+                continue;
+            }
+            n_thms += 1;
+            if selftest > 0 && n_thms % selftest as u64 == 0 {
+                match permute::check(st_ref, &mut h, d.ty, &d.level_params, &mut rng) {
+                    permute::Outcome::Same => st_same += 1,
+                    permute::Outcome::Identity => st_ident += 1,
+                    permute::Outcome::Mismatch(m) => {
+                        st_bad += 1;
+                        if st_bad <= 20 {
+                            eprintln!("SELFTEST MISMATCH {}: {}", name, m);
+                        }
                     }
                 }
             }
+            send(Item::Thm { name, content, d });
         }
-    }
-    fd.flush().unwrap();
+        drop(send);
+        drop(job_tx);
+        let unknown: u64 = workers.into_iter().map(|w| w.join().expect("worker panicked")).sum();
+        (writer.join().expect("writer panicked"), unknown)
+    });
+    h.unknown_refs += unknown;
     refs.out.flush().unwrap();
-    if let Some(w) = ff.as_mut() {
-        w.flush().unwrap();
-    }
-    fc.flush().unwrap();
     let mut fs = File::create(out.join("scan_stats.txt")).unwrap();
     let stats = format!(
         "edges\t{}\nfragments\t{}\nfragments_skipped_large_context\t{}\nlines\t{}\nexprs\t{}\ndecls\t{}\ntheorems\t{}\ntheorems_with_ties\t{}\nunknown_refs\t{}\nselftest_same\t{}\nselftest_identity\t{}\nselftest_mismatch\t{}\nseconds\t{:.1}\n",
-        refs.n_edges, n_frags, n_frag_skipped, n_lines, st.n_exprs, n_decls, n_thms, n_ties, h.unknown_refs, st_same, st_ident, st_bad, t0.elapsed().as_secs_f64()
+        refs.n_edges, tot.frags, tot.skipped, n_lines, st.n_exprs(), n_decls, n_thms, tot.ties, h.unknown_refs, st_same, st_ident, st_bad, t0.elapsed().as_secs_f64()
     );
     fs.write_all(stats.as_bytes()).unwrap();
     eprint!("{}", stats);

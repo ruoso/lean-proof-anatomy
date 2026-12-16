@@ -21,7 +21,7 @@ impl Rng {
 
 /// Rewrite `e` (in a context where telescope binder `r` sat at position `r`
 /// of `old_len`) for a context where it sits at `pos[r]` of `new_len`.
-fn reindex(st: &mut Store, e: u32, d: u32, old_len: usize, new_len: usize, pos: &[usize], memo: &mut FxHashMap<(u32, u32), u32>) -> u32 {
+fn reindex(st: &Store, e: u32, d: u32, old_len: usize, new_len: usize, pos: &[usize], memo: &mut FxHashMap<(u32, u32), u32>) -> u32 {
     if st.loose(e) <= d {
         return e;
     }
@@ -69,7 +69,7 @@ pub enum Outcome {
 }
 
 /// Permute the telescope of `ty` and compare canonical forms.
-pub fn check(st: &mut Store, h: &mut Hashing, ty: u32, lps: &[u32], rng: &mut Rng) -> Outcome {
+pub fn check(st: &Store, h: &mut Hashing, ty: u32, lps: &[u32], rng: &mut Rng) -> Outcome {
     h.set_context_pub(lps);
     let (tel, concl) = h.telescope(st, ty);
     let n = tel.len();

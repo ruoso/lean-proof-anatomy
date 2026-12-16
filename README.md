@@ -144,7 +144,8 @@ To build from source instead, build each crate, always with a bounded `-j`:
 Get a `lean4export` NDJSON (format 3) export of the development, then:
 
 ```sh
-# hashes, canonical statements, clauses, fragments and the dependency graph (≈3 min here)
+# hashes, canonical statements, clauses, fragments and the dependency graph
+# (about a minute here; --jobs N sets the worker threads, default: cores minus 2)
 zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR --fragments
 
 # duplicate groups, subsumption, near pairs, fragment matches

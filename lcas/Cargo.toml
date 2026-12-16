@@ -6,6 +6,7 @@ license = "BSD-3-Clause"
 
 [dependencies]
 blake3 = "1.8.9"
+crossbeam-channel = "0.5"
 memmap2 = "0.9.12"
 rustc-hash = "2.1.5"
 serde_json = "1.0.157"
