@@ -13,7 +13,7 @@
 //! real disk, not tmpfs). `report` groups duplicates and finds subsumed
 //! clauses.
 
-use lcas::{bridge, canon, fanout, graph, hash, parse, permute, report, store};
+use lcas::{bridge, canon, closure, fanout, graph, hash, parse, permute, report, store};
 
 use canon::{Canon, Hashing};
 use hash::hex;
@@ -26,7 +26,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N]"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N] [--work DIR] [--block-bits N] [--jobs N]"
     );
     std::process::exit(2)
 }
@@ -48,7 +48,7 @@ fn main() {
                 if args.len() < 3 {
                     usage();
                 }
-                let (mut prefixes, mut top) = (Vec::new(), 30usize);
+                let (mut prefixes, mut top, mut work, mut cp) = (Vec::new(), 30usize, None, closure::Params::default());
                 let mut it = args[3..].iter();
                 while let Some(a) = it.next() {
                     match a.as_str() {
@@ -58,10 +58,15 @@ fn main() {
                             eprintln!("library names: {}", n);
                         }
                         "--top" => top = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                        "--work" => work = Some(PathBuf::from(it.next().unwrap_or_else(|| usage()))),
+                        "--block-bits" => cp.block_bits = it.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+                        "--jobs" => cp.threads = it.next().and_then(|s| s.parse().ok()).filter(|&j| j > 0).unwrap_or_else(|| usage()),
                         _ => usage(),
                     }
                 }
-                fanout::run_balance(&PathBuf::from(&args[2]), &prefixes, top)
+                let dir = PathBuf::from(&args[2]);
+                let work = work.unwrap_or_else(|| dir.clone());
+                fanout::run_balance(&dir, &work, &prefixes, top, &cp)
             }
             Some("fanout") => {
                 if args.len() < 3 {

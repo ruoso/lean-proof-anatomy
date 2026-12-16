@@ -4,6 +4,7 @@
 
 pub mod bridge;
 pub mod canon;
+pub mod closure;
 pub mod dom;
 pub mod fanout;
 pub mod graph;

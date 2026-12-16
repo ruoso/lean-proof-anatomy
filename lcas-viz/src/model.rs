@@ -6,7 +6,8 @@
 //! lower one. Names only come in for display, through the methods below.
 
 use lcas::dom::{Csr, NONE};
-use lcas::fanout::{balances, Balance, Dag, Fanout, PartKind, PartParams, Partition};
+use lcas::closure::{self, balances, Balance};
+use lcas::fanout::{Dag, Fanout, PartKind, PartParams, Partition};
 use lcas::graph::{analyse, dominated_weight, load, DeclRow};
 use lcas::nodes::{Labels, Nodes};
 use lcas::report::{is_project, unprivate};
@@ -166,9 +167,22 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
     }
     say(t0, "dominator tree");
 
-    let group: Vec<u32> = (0..n as u32).collect();
+    // Exact closure sizes: saved by `lcas balance`, or computed here
+    // (file-backed, in the output directory) and saved for next time.
+    let succ = Csr::from_edges(n, &nodes.edges);
+    let cpath = dir.join("closure.bin");
+    let counts = closure::load(&cpath, n, nodes.edges.len()).unwrap_or_else(|| {
+        let c = closure::closure_counts(&succ, &is_proj, dir, &closure::Params::default(), &|d, b| {
+            if d == b || d % 16 == 0 {
+                say(t0, &format!("closure sizes: block {}/{}", d, b));
+            }
+        });
+        closure::save(&cpath, &c, nodes.edges.len());
+        c
+    });
     let want: Vec<bool> = (0..n).map(|v| is_proj[v] && labels.written[v]).collect();
-    let bl = balances(n, &nodes.edges, &is_proj, &group, &want);
+    let bl = balances(&succ, &is_proj, &counts.proj, &want);
+    drop(succ);
     let mut ranking: Vec<u32> = bl.iter().map(|b| b.node).collect();
     let balance: FxHashMap<u32, Balance> = bl.into_iter().map(|b| (b.node, b)).collect();
     ranking.sort_by_key(|v| {
@@ -191,8 +205,8 @@ pub fn load_model(dir: &Path, prefixes: &[String], root_name: &str, repaint: imp
     // Sizes for choosing what the flow shows: exact project closures.
     let sizes: Vec<f64> = {
         let mut v = vec![0f64; n];
-        for (&d, b) in &balance {
-            v[comp[d as usize] as usize] = b.total as f64;
+        for x in 0..n {
+            v[comp[x] as usize] = (counts.proj[x] - is_proj[x] as u32) as f64;
         }
         v
     };

@@ -15,7 +15,7 @@ It was built to study the machine-generated Lean proof of the Riemann Hypothesis
 
 ![The flow view at the root of the proof](docs/img/flow.png)
 
-*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (25,316 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 3 users.*
+*The whole proof as a flow, coloured by source folder. `star_inequality` splits into the Determinant/Twist branch (25,442 project nodes), whose two big Congruences and OneLift sub-branches are visible next to it, and the smaller Reduction pieces at the bottom. A shared node such as `Rows.twistFactor_ne_zero` appears once, with a band from each of its 2 users.*
 
 The docs that come with the proof give its logical skeleton: Theorems A, B, C, then `star_inequality`, then `grh`. This tool adds what the docs can't state:
 - **sizes**;
@@ -53,7 +53,7 @@ Each row's small colour chip and grey text give its source folder.
 
 ![Overview: the dominator tree from the root](docs/img/overview.png)
 
-This is an icicle of the dominator tree. Node *d* dominates *x* if every dependency path from the root to *x* passes through *d*. Each block holds what is reachable only through it, and its width is that count. The top of the tree is the proof's spine: `riemannHypothesis → grh → … → star_inequality`. Click a block to focus on it, or double-click to open its split.
+This is an icicle of the dominator tree. Node *d* dominates *x* if every dependency path from the root to *x* passes through *d*. Each block holds what is reachable only through it, and its width is that count. The top of the tree is the proof's spine: `riemannHypothesis → grh → … → star_inequality`. (`grh` is shown as `LFunction_ne_zero_of_half_lt_re`, the name `Main.lean` gives the same statement.) Click a block to focus on it, or double-click to open its split.
 
 ### Flow: the closure as a Sankey diagram
 
@@ -117,9 +117,18 @@ Masks use as many words as needed, so any number of children works. The same pas
 
 The dominator tree, behind the Overview and the detail panel's dominator facts, is computed with the semi-NCA algorithm over the whole graph, taking about 0.3 s. A node's dominated count is the size of its subtree. This differs from its closure: what a node shares with others belongs to a common dominator higher up.
 
-### 4. Exhaustive balance
+### 4. Exhaustive balance from exact closure sizes
 
-Balance needs the project closure of every project node and of each of its children. Every project node gets a bitset of the project nodes it reaches (39,015 bits). They are computed in node order, each one the OR of its dependencies' bitsets. Closures are popcounts, so the whole ranking takes about 3 s.
+The graph is acyclic and a node's own part is the node itself, so what *v*'s children reach together is *v*'s closure without *v*. Balance therefore needs only one number per node, the size of its project closure:
+
+> balance(*v*) = |closure(*v*)| − [*v* is project] − max over children *c* of |closure(*c*)|
+
+`lcas::closure` computes the closure sizes of every node exactly, in blocks of 16,384 bits (node ids):
+- For each block, one pass over the nodes in id order gives every node the row of block bits it reaches: the OR of its children's rows, plus its own bit. The row popcounts are added to the counts, and the block is discarded.
+- Nodes below the block can't reach it, so they are skipped. Nodes that reach nothing in the block get no row. A node outside the block with a single non-empty child shares that child's row.
+- Rows live in a sparse file per thread, mapped into memory. Blocks are independent and run in parallel.
+
+The counts are saved as `closure.bin` in the output directory. `lcas balance` writes it, and the viewer loads it, or computes and saves it on first start. It takes about 2 s for this proof, and 24 s for the original machine-written export (1.1 million nodes, 99 million edges). The flow view uses the same counts to decide which nodes are large enough to show.
 
 ### 5. The flow layout: levels first, then bands
 

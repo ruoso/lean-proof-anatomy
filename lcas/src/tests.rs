@@ -1025,52 +1025,115 @@ fn fanout_groups_auxiliaries_with_their_owner() {
 }
 
 /// The exhaustive bitset pass agrees with the per-node fan-out, with groups.
-#[test]
-fn balances_match_fanout() {
-    use crate::fanout::{balances, Dag};
+mod closure_counts {
+    use crate::closure::{balances, closure_counts, Params};
+    use crate::dom::Csr;
+    use crate::fanout::Dag;
     use crate::permute::Rng;
-    let mut rng = Rng::new(7);
-    for _round in 0..25 {
-        let n = 40 + rng.below(160);
+
+    fn work() -> std::path::PathBuf {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        std::env::temp_dir().join(format!("lcas-closure-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    fn graph(rng: &mut Rng, n: usize, fan: usize) -> (Vec<(u32, u32)>, Vec<bool>) {
         let mut e = Vec::new();
         for s in 1..n {
-            for _ in 0..rng.below(5) {
-                e.push((s as u32, rng.below(s) as u32));
+            for _ in 0..rng.below(fan) {
+                // mostly near, sometimes far, like a real export
+                let d = if rng.below(3) == 0 { rng.below(s) } else { s - 1 - rng.below(s.min(20)) };
+                e.push((s as u32, d as u32));
             }
         }
         e.sort_unstable();
         e.dedup();
-        let is_proj: Vec<bool> = (0..n).map(|_| rng.below(3) > 0).collect();
-        // some nodes are auxiliaries of a later owner
-        let mut group: Vec<u32> = (0..n as u32).collect();
-        for v in 0..n.saturating_sub(1) {
-            if rng.below(6) == 0 {
-                group[v] = (v + 1 + rng.below(n - v - 1)) as u32;
-            }
-        }
+        (e, (0..n).map(|_| rng.below(3) > 0).collect())
+    }
+
+    fn brute(n: usize, succ: &Csr, is_proj: &[bool]) -> (Vec<u32>, Vec<u32>) {
+        let (mut all, mut proj) = (vec![0; n], vec![0; n]);
         for v in 0..n {
-            // owners are their own group (no chains)
-            if group[group[v] as usize] != group[v] {
-                group[v] = v as u32;
+            let mut seen = vec![false; n];
+            let mut st = vec![v as u32];
+            seen[v] = true;
+            while let Some(x) = st.pop() {
+                all[v] += 1;
+                proj[v] += is_proj[x as usize] as u32;
+                for &y in succ.neighbours(x) {
+                    if !seen[y as usize] {
+                        seen[y as usize] = true;
+                        st.push(y);
+                    }
+                }
             }
         }
-        let want: Vec<bool> = (0..n).map(|v| is_proj[v] && group[v] == v as u32).collect();
-        let b = balances(n, &e, &is_proj, &group, &want);
-        let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
-        let (mut d, comp) = Dag::new(n, &e, vec![1; n], wp);
-        assert_eq!(d.n, n);
-        let cgroup: Vec<u32> = {
-            let mut g = vec![0u32; n];
-            for v in 0..n {
-                g[comp[v] as usize] = comp[group[v] as usize];
+        (all, proj)
+    }
+
+    #[test]
+    fn any_block_size_and_thread_count_gives_exact_counts() {
+        let mut rng = Rng::new(11);
+        for round in 0..12 {
+            let n = 1 + rng.below(400);
+            let (e, is_proj) = graph(&mut rng, n, 1 + round % 6);
+            let succ = Csr::from_edges(n, &e);
+            let want = brute(n, &succ, &is_proj);
+            for (bits, threads) in [(64, 1), (64, 3), (128, 2), (1000, 4), (1 << 16, 1)] {
+                let w = work();
+                let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: bits, threads }, &|_, _| {});
+                assert_eq!((&c.all, &c.proj), (&want.0, &want.1), "n {} bits {} threads {}", n, bits, threads);
+                assert!(std::fs::read_dir(&w).unwrap().next().is_none(), "row files are removed");
+                std::fs::remove_dir(&w).unwrap();
             }
-            g
-        };
-        for x in &b {
-            let f = d.fanout(comp[x.node as usize], &cgroup, 0);
-            let big = f.children.iter().map(|c| c.closure_proj).max().unwrap_or(0);
-            assert_eq!((x.total, x.biggest, x.children as usize), (f.total_proj, big, f.children.len()), "node {}", x.node);
         }
+    }
+
+    #[test]
+    fn empty_graph() {
+        let w = work();
+        let c = closure_counts(&Csr::from_edges(0, &[]), &[], &w, &Params::default(), &|_, _| {});
+        assert!(c.all.is_empty());
+        std::fs::remove_dir_all(&w).ok();
+    }
+
+    #[test]
+    fn balances_match_fanout() {
+        let mut rng = Rng::new(7);
+        for _ in 0..25 {
+            let n = 40 + rng.below(160);
+            let (e, is_proj) = graph(&mut rng, n, 5);
+            let succ = Csr::from_edges(n, &e);
+            let w = work();
+            let c = closure_counts(&succ, &is_proj, &w, &Params { block_bits: 64, threads: 2 }, &|_, _| {});
+            std::fs::remove_dir_all(&w).ok();
+            let b = balances(&succ, &is_proj, &c.proj, &is_proj);
+            let wp: Vec<u64> = is_proj.iter().map(|&p| p as u64).collect();
+            let (mut d, comp) = Dag::new(n, &e, vec![1; n], wp);
+            assert_eq!(d.n, n);
+            let ident: Vec<u32> = (0..n as u32).collect();
+            for x in &b {
+                let f = d.fanout(comp[x.node as usize], &ident, 0);
+                let big = f.children.iter().map(|c| c.closure_proj).max().unwrap_or(0);
+                assert_eq!((x.total, x.biggest, x.children as usize), (f.total_proj, big, f.children.len()), "node {}", x.node);
+                if x.biggest_group != u32::MAX {
+                    assert_eq!(c.proj[x.biggest_group as usize] as u64, x.biggest);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn saved_counts_load_only_for_the_same_graph() {
+        let w = work();
+        std::fs::create_dir_all(&w).unwrap();
+        let c = crate::closure::Counts { all: vec![1, 2, 5], proj: vec![0, 1, 3] };
+        let p = w.join("closure.bin");
+        crate::closure::save(&p, &c, 4);
+        let l = crate::closure::load(&p, 3, 4).unwrap();
+        assert_eq!((l.all, l.proj), (c.all, c.proj));
+        assert!(crate::closure::load(&p, 3, 5).is_none());
+        assert!(crate::closure::load(&p, 4, 4).is_none());
+        std::fs::remove_dir_all(&w).ok();
     }
 }
 

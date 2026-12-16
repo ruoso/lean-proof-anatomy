@@ -365,151 +365,45 @@ fn out_nodes_len(doc: &serde_json::Value) -> usize {
     doc["nodes"].as_object().map(|m| m.len()).unwrap_or(0)
 }
 
-/// Balance of a node: its project closure (without its own part) minus the
-/// largest child group's project closure.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Balance {
-    pub node: u32,
-    pub total: u64,
-    pub biggest: u64,
-    pub biggest_group: u32,
-    pub children: u32,
-}
-
-/// Exhaustive balances over an acyclic graph whose edges all go from a
-/// higher index to a lower one (a lean4export's declaration order).
-/// `group` is the display grouping, as for `Dag::fanout`; a balance is
-/// computed for every node with `want[v]`, which must be its own group.
-/// Every project node gets a bit; a node's set is the OR of its
-/// successors' sets, computed dependencies first.
-pub fn balances(n: usize, edges: &[(u32, u32)], is_proj: &[bool], group: &[u32], want: &[bool]) -> Vec<Balance> {
-    for &(s, d) in edges {
-        assert!(d < s, "edge {} -> {} is not dependency-ordered", s, d);
-    }
-    let succ = Csr::from_edges(n, edges);
-    let mut bit = vec![u32::MAX; n];
-    let mut nb = 0u32;
-    for v in 0..n {
-        if is_proj[v] {
-            bit[v] = nb;
-            nb += 1;
-        }
-    }
-    let words = (nb as usize).div_ceil(64).max(1);
-    // Sets only for nodes that reach a project node.
-    const NO: u32 = u32::MAX;
-    let mut slot = vec![NO; n];
-    let mut arena: Vec<u64> = Vec::new();
-    for v in 0..n {
-        let has = is_proj[v] || succ.neighbours(v as u32).iter().any(|&y| slot[y as usize] != NO);
-        if !has {
-            continue;
-        }
-        let base = arena.len();
-        arena.resize(base + words, 0);
-        for &y in succ.neighbours(v as u32) {
-            let s = slot[y as usize];
-            if s != NO {
-                let yb = s as usize * words;
-                for w in 0..words {
-                    arena[base + w] |= arena[yb + w];
-                }
-            }
-        }
-        if is_proj[v] {
-            let b = bit[v] as usize;
-            arena[base + b / 64] |= 1 << (b % 64);
-        }
-        slot[v] = (base / words) as u32;
-    }
-
-    let mut out = Vec::new();
-    let mut own: Vec<u32> = Vec::new();
-    let mut in_own = vec![false; n];
-    let mut acc = vec![0u64; words];
-    let mut total = vec![0u64; words];
-    for v in 0..n as u32 {
-        if !want[v as usize] {
-            continue;
-        }
-        // Own part: v and its group members reachable through the group.
-        own.clear();
-        own.push(v);
-        in_own[v as usize] = true;
-        let mut i = 0;
-        while i < own.len() {
-            let x = own[i];
-            i += 1;
-            for &y in succ.neighbours(x) {
-                if group[y as usize] == group[v as usize] && !in_own[y as usize] {
-                    in_own[y as usize] = true;
-                    own.push(y);
-                }
-            }
-        }
-        // Child groups and their seeds.
-        let mut seeds: Vec<(u32, u32)> = Vec::new();
-        for &x in &own {
-            for &y in succ.neighbours(x) {
-                if !in_own[y as usize] {
-                    seeds.push((group[y as usize], y));
-                }
-            }
-        }
-        seeds.sort_unstable();
-        seeds.dedup();
-        // Bits of the own part, to clear from every set.
-        let own_bits: Vec<usize> = own.iter().filter(|&&x| is_proj[x as usize]).map(|&x| bit[x as usize] as usize).collect();
-        let count = |set: &mut [u64]| -> u64 {
-            for &b in &own_bits {
-                set[b / 64] &= !(1 << (b % 64));
-            }
-            set.iter().map(|w| w.count_ones() as u64).sum()
-        };
-        total.iter_mut().for_each(|w| *w = 0);
-        let (mut biggest, mut biggest_group, mut ngroups) = (0u64, u32::MAX, 0u32);
-        let mut j = 0;
-        while j < seeds.len() {
-            let g = seeds[j].0;
-            acc.iter_mut().for_each(|w| *w = 0);
-            while j < seeds.len() && seeds[j].0 == g {
-                let s = slot[seeds[j].1 as usize];
-                if s != NO {
-                    let yb = s as usize * words;
-                    for w in 0..words {
-                        acc[w] |= arena[yb + w];
-                    }
-                }
-                j += 1;
-            }
-            ngroups += 1;
-            for w in 0..words {
-                total[w] |= acc[w];
-            }
-            let c = count(&mut acc);
-            if c > biggest || biggest_group == u32::MAX {
-                biggest = c;
-                biggest_group = g;
-            }
-        }
-        let t = count(&mut total);
-        for &x in &own {
-            in_own[x as usize] = false;
-        }
-        out.push(Balance { node: v, total: t, biggest, biggest_group, children: ngroups });
-    }
-    out
-}
-
-pub fn run_balance(dir: &Path, prefixes: &[String], top: usize) {
+/// `lcas balance`: exact closure sizes of every node (file-backed, see
+/// `closure`), saved as `closure.bin`, and the balance ranking.
+pub fn run_balance(dir: &Path, work: &Path, prefixes: &[String], top: usize, cp: &crate::closure::Params) {
+    use crate::closure;
     let t0 = std::time::Instant::now();
     let (decls, edges) = load(dir);
     let nodes = Nodes::build(&decls, &edges);
+    drop(edges);
     let labels = Labels::new(&nodes, &decls, |n| is_project(n, prefixes));
     let n = nodes.n;
-    let group: Vec<u32> = (0..n as u32).collect();
+    let succ = Csr::from_edges(n, &nodes.edges);
+    eprintln!(
+        "{} nodes ({} project), {} edges; blocks of {} bits on {} threads ({:.1?})",
+        n,
+        labels.project.iter().filter(|&&p| p).count(),
+        nodes.edges.len(),
+        cp.block_bits,
+        cp.threads,
+        t0.elapsed()
+    );
+    let path = dir.join("closure.bin");
+    let counts = match closure::load(&path, n, nodes.edges.len()) {
+        Some(c) => {
+            eprintln!("closure sizes from {}", path.display());
+            c
+        }
+        None => {
+            let c = closure::closure_counts(&succ, &labels.project, work, cp, &|d, b| {
+                if d == b || d % 16 == 0 {
+                    eprintln!("  block {}/{} ({:.1?})", d, b, t0.elapsed());
+                }
+            });
+            closure::save(&path, &c, nodes.edges.len());
+            eprintln!("closure sizes -> {} ({:.1?})", path.display(), t0.elapsed());
+            c
+        }
+    };
     let want: Vec<bool> = (0..n).map(|v| labels.project[v] && labels.written[v]).collect();
-    let mut b = balances(n, &nodes.edges, &labels.project, &group, &want);
+    let mut b = closure::balances(&succ, &labels.project, &counts.proj, &want);
     eprintln!("{} project nodes ranked ({:.1?})", b.len(), t0.elapsed());
     b.sort_by_key(|x| std::cmp::Reverse((x.total - x.biggest, x.total)));
     let name = |v: u32| decls[labels.name[v as usize] as usize].name.as_str();
