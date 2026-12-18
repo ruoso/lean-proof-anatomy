@@ -13,6 +13,7 @@ A proof of that size is too large to read front to back, so we ask the questions
    - Which statements are proved more than once under different names?
    - Which are special cases of others?
    - Which intermediate claims are proved inline again and again instead of becoming a lemma?
+   - Which sets of assumptions are spelled out again and again instead of becoming a definition?
 2. **How is the whole put together?** Where does the weight sit, what does each part need on its own, and where are the forks?
 
 Two tools answer them:
@@ -107,6 +108,23 @@ On the community `main` (`77e12824`):
 - it **rejected the control** with `application type mismatch` at `LcasBridge.bad_b0`.
 
 So every equality and subsumption `lcas` reports on these two versions is a kernel-checked theorem, not a heuristic.
+
+## Concept candidates: assumptions that travel together
+
+A set of hypotheses that many theorems assume together may be a concept without a name: a `class` or `structure` could state it once. The scan hashes every **hypothesis** (an instance or proposition argument) on its own, like an L1 component with its variables numbered locally, except that universe levels and the binder kind are dropped: `[NumberField K]` has one hash in every theorem, and `[Fact p]` and `(h : Fact p)` are the same. `lcas concepts` then, for each hand-written project theorem:
+
+- drops the hypotheses another hypothesis of the same theorem mentions. `[Field K]` has to be there for `[NumberField K]` to make sense, so it says nothing on its own;
+- groups the rest by the variable they are about, so "`p` is prime and `p` is odd" differs from "`p` is prime and `q` is odd";
+- reports the **closed frequent sets**: at least two hypotheses about one variable, together in at least `--min-theorems` theorems (default 15), that gain no other hypothesis in all of them.
+
+Then it keeps what a maintainer would look at:
+
+- sets made only of hypotheses common in the library (`[lib]`), such as `[Fintype ι] [DecidableEq ι]`, are left out unless `--include-library` is given;
+- sets that cover the same hypotheses of the same theorems through different variables are one row, and nested sets form a **family**;
+- rows are ranked by the number of **distinct source files** they occur in. Elaboration copies a `variable` line's hypotheses into every theorem below it, so a set confined to one file is usually one line of source;
+- a set that the fields of an existing structure contain is marked with that structure: the theorems spell out something already named.
+
+`implied` says how often a set's rarest hypothesis comes with all the others, and `top_file` what share of its theorems sit in its busiest file. Hypotheses are shown with the binder names of their first use. Single hypotheses with a constant or literal argument, such as `5 ≤ p`, that many theorems in several files state are listed too: one assumption can be a concept as well.
 
 ## What it finds in the readable proof
 
@@ -205,6 +223,15 @@ What this says:
 
 "Project" here means names under `New.`, as in the readable edition. A few project namespaces under `src/Lib` lie outside it (`Space`, `CMLattice`, `Grading`, …), so both columns count them as library.
 
+### Concept candidates on `main`
+
+On `New.`, 18,054 hand-written theorems have hypotheses. They give 154 sets in at least 15 theorems, in 82 families. The authors already name their main structures with classes (`CMType` extends `NumberField` and `IsCMField`; `SemilocalField` extends `CommRing`, `TopologicalSpace` and `MeasureSpace`), so those don't show up. What remains:
+
+- **one assumption, everywhere:** `HasEnoughRootsOfUnity E 5040` is stated in 296 theorems across 58 files, each time by hand. It comes with `S.IsAdmissible` in 116 of them (18 files) and with `CMType E` in 32 (15 files);
+- **already named, but spelled out:** 7 sets lie inside an existing structure's fields. For example, 16 theorems assume `k.IsUnramified` and `5 ≤ p` separately, the two fields of `New.Lift.KummerChart.Letter.IsLongGap`;
+- **project pairs across files:** `WeilData E` with `IsConjDisjoint`, `HasWeight` or `IsAdmissible` (8–11 files each), and `Place A` with `IsHermitianUnit` (89 theorems, 10 files);
+- **`variable` blocks, ranked low:** `IsVacuum` with three topology and measure classes is in 58 theorems but only 3 files, and the locally compact group with a Haar measure in 1–3.
+
 ## What it finds in the original machine-written proof
 
 The same analysis runs on the original export: 1,468,418 declarations in 7.7 GB of compressed `lean4export` NDJSON. Scanning it took 61 minutes on 12 worker threads. Its declarations share no project prefix, so `lcas classify` separates project from library code. It takes the readable edition's library names as known, then uses private names' modules, project namespaces and, last, dependencies. That gives 1,255,011 project and 213,407 library declarations.
@@ -282,7 +309,7 @@ To build from source instead, build each crate, always with a bounded `-j`:
 Get a `lean4export` NDJSON (format 3) export of the development, then:
 
 ```sh
-# hashes, canonical statements, clauses, fragments and the dependency graph
+# hashes, canonical statements, clauses, hypotheses, fragments and the dependency graph
 # (about a minute here; --jobs N sets the worker threads, default: cores minus 2)
 zstd -dc export.ndjson.zst | lcas scan WORKDIR OUTDIR --fragments
 
@@ -295,6 +322,12 @@ lcas report OUTDIR --project New.          # or --library NAMES_FILE
 lcas classify OUTDIR --reference REF_OUTDIR --reference-project New. --out library.txt
 lcas report OUTDIR --library library.txt   # the other commands take --library too
 
+# concept candidates. File counts, which the ranking uses, and file:line come
+# from the .ilean files of a `lake build` of the exported commit; locate
+# doesn't need the scan and can run any time
+lcas locate OUTDIR .lake/build/lib/lean
+lcas concepts OUTDIR --project New.        # or --library; --min-theorems N, --library-common N, --include-library
+
 # bridges as NDJSON, ready to append to the export and check with a kernel
 zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 
@@ -304,11 +337,16 @@ lcas fanout OUTDIR --project New.
 lcas balance OUTDIR --project New.
 ```
 
-`WORKDIR` holds large memory-mapped scratch columns and must be on a real disk, not tmpfs. The scan maps its columns from files, so it doesn't need the whole expression graph in RAM.
+`concepts` reads `hyps.tsv` and `structs.tsv`, which the scan writes with or without `--fragments`; an `OUTDIR` from before them needs a new scan. `WORKDIR` holds large memory-mapped scratch columns and must be on a real disk, not tmpfs. The scan maps its columns from files, so it doesn't need the whole expression graph in RAM.
 
 | output | contents |
 |---|---|
 | `decls.tsv`, `clauses.tsv` | Per declaration: kind, L0 content hash, L1 statement hash, key, binder roles, component count, ties. Per clause: key and components. |
+| `hyps.tsv`, `structs.tsv` | Per hypothesis of every theorem: binder position, binder info, hash, the binders it mentions and their names, a constant-or-literal flag, a structure-field/instance flag, a rough rendering. Per structure: its fields, hashed the same way. |
+| `locations.tsv` | From `lcas locate`: each declaration's source file, line and last line. |
+| `concepts.tsv` | Concept candidates: fingerprint, family, files, `top_file`, theorems, size, `implied`, hypotheses common in the library, merged variants, the variable, the hypotheses, `named_by`, sample theorems. |
+| `concept_uses.tsv` | Every use of a candidate: fingerprint, theorem, `file:line`, the variable's binder position, and the binder positions of its hypotheses in the order of `concepts.tsv` (leading binders, from 0). |
+| `recurring.tsv` | Recurring single assumptions: hash, files, theorems, the hypothesis, sample locations. |
 | `l0_groups.tsv`, `l1_groups.tsv` | Groups of theorems with the same statement, tagged written/generated and project/library. |
 | `subsumed.tsv`, `near.tsv` | Special cases with their subsumers; one-component-apart pairs. |
 | `frag_lemma.tsv`, `frag_repeated.tsv` | Inline claims an existing lemma proves; claims proved inline in several declarations. |
@@ -323,7 +361,8 @@ The viewer reads `OUTDIR` directly; see [lcas-viz/README.md](lcas-viz/README.md)
 
 - **Matches are exact, up to the stated abstractions.** Statements that are equal only after unfolding a definition, rewriting, or changing `≤` to `<` + `=` are not found. Near pairs are the only approximate signal.
 - **Ties and the greedy component order only cause missed matches,** never false ones. In the readable edition and on `main`, every reported match is kernel-checked through a bridge.
-- **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …), and **"project" by namespace prefix** or by an explicit `--library` list (made by `lcas classify` for the original).
+- **"Generated" is decided by name pattern** (`_simp_`, `_proof_`, `match_`, `eq_N`, …; for concepts also generated `inst…` instances and structure-field projections), and **"project" by namespace prefix** or by an explicit `--library` list (made by `lcas classify` for the original).
+- **Concept candidates are only listed.** The thresholds (15 theorems, 100 library uses for `[lib]`) are arbitrary, and whether a set deserves a name is a mathematical judgement. `.ilean` files cover only the built package, so declarations from dependencies have no location.
 - **Fragments see the elaborated term.** A `have` that a tactic elaborated differently, or one inlined by the elaborator, can't be found.
 - **Redundancy isn't always a defect.** A without-loss-of-generality case lemma and its general form are both meant to be there.
 

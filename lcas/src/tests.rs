@@ -1501,3 +1501,225 @@ fn classify_rules() {
     assert_eq!(o.project, vec![false, false, true, true, true, false, true]);
     assert_eq!(o.project_namespaces, vec![("Upper".to_string(), 1)]);
 }
+
+// ---------------------------------------------------------------- hypotheses and concepts
+
+mod hypotheses {
+    use super::*;
+    use crate::canon::Hyp;
+
+    /// Declare `name : Nat → Prop` so that its applications are propositions.
+    fn pred(t: &mut Tc, name: &str) {
+        let ty = t.build(&pi("x", nat(), Sort(0)), &mut vec![]);
+        let n = t.name(name);
+        let d = Decl { kind: DeclKind::Axiom, name: n, level_params: vec![], ty, value: None, extra: String::new(), types: vec![], ctors: vec![], recs: vec![] };
+        t.h.declare(&t.st, &d);
+    }
+
+    fn hyps(t: &mut Tc, binders: &[(&'static str, T)], concl: T) -> Vec<Hyp> {
+        let ty = t.stmt(binders, concl);
+        let d = t.thm_decl("thm", ty, vec![]);
+        t.h.statement(&t.st, &d);
+        t.h.hypotheses(&t.st, ty)
+    }
+
+    #[test]
+    fn hash_ignores_position_and_conclusion() {
+        let mut t = Tc::new();
+        pred(&mut t, "Prime");
+        pred(&mut t, "Odd");
+        let a = hyps(&mut t, &[("n", nat()), ("p", nat()), ("hp", app("Prime", vec![v("p")])), ("ho", app("Odd", vec![v("p")]))], le(v("p"), v("n")));
+        let b = hyps(&mut t, &[("q", nat()), ("hq", app("Prime", vec![v("q")]))], eq(v("q"), v("q")));
+        assert_eq!(a.len(), 2, "data binders are not hypotheses");
+        assert_eq!(b.len(), 1);
+        assert_eq!(a[0].hash, b[0].hash, "Prime p hashes the same anywhere");
+        assert_ne!(a[0].hash, a[1].hash);
+        assert_eq!((a[0].idx, a[0].refs.clone()), (2, vec![1]));
+        assert_eq!(a[1].refs, vec![1]);
+        assert_eq!(a[0].text, "Prime #0");
+        assert!(!a[0].specific, "only variables as arguments");
+    }
+
+    #[test]
+    fn variables_are_numbered_locally() {
+        // R a b and R b a: the same hypothesis up to which variables it is
+        // about. R is not a declared predicate, so the binder is made an
+        // instance argument.
+        let r = |x, y| app("R", vec![v(x), v(y)]);
+        let mut t = Tc::new();
+        let ty_a = t.stmt(&[("a", nat()), ("b", nat()), ("h", r("a", "b"))], le(v("a"), v("b")));
+        let ty_b = t.stmt(&[("a", nat()), ("b", nat()), ("h", r("b", "a"))], le(v("a"), v("b")));
+        let inst = |t: &mut Tc, ty: u32| {
+            // Rebuild the third binder with instance-implicit info.
+            let (p0, p1) = (ty, t.st.b(ty));
+            let p2 = t.st.b(p1);
+            let p2i = t.st.push(K::Pi, t.st.a(p2), t.st.b(p2), 3);
+            let p1i = t.st.push(K::Pi, t.st.a(p1), p2i, 0);
+            t.st.push(K::Pi, t.st.a(p0), p1i, 0)
+        };
+        let (ia, ib) = (inst(&mut t, ty_a), inst(&mut t, ty_b));
+        let ha = t.h.hypotheses(&t.st, ia);
+        let hb = t.h.hypotheses(&t.st, ib);
+        assert_eq!(ha[0].hash, hb[0].hash, "R #0 #1 either way");
+        assert_eq!(ha[0].refs, vec![0, 1]);
+        assert_eq!(hb[0].refs, vec![1, 0]);
+        assert_eq!(ha[0].info, 3);
+    }
+
+    #[test]
+    fn universe_levels_are_erased() {
+        let mut t = Tc::new();
+        let u = t.name("u");
+        t.st.set_level(1, Level::Param(u));
+        t.st.set_level(2, Level::Succ(0));
+        let mk = |t: &mut Tc, lvl: u32| {
+            let n = t.name("Fintype");
+            let off = t.st.push_levels(&[lvl]);
+            let f = t.st.push(K::Const, n, off, 1);
+            let x = t.st.push(K::BVar, 0, 0, 0);
+            let h = t.st.push(K::App, f, x, 0);
+            let concl = t.build(&Sort(0), &mut vec![]);
+            let body = t.st.push(K::Pi, h, concl, 3);
+            let s = t.st.push(K::Sort, lvl, 0, 0);
+            t.st.push(K::Pi, s, body, 0)
+        };
+        let (a, b) = (mk(&mut t, 1), mk(&mut t, 2));
+        t.h.set_context_pub(&[u]);
+        let ha = t.h.hypotheses(&t.st, a);
+        let hb = t.h.hypotheses(&t.st, b);
+        assert_eq!(ha[0].hash, hb[0].hash);
+    }
+
+    #[test]
+    fn closed_sets_and_names() {
+        use crate::concepts::{closed_sets, with_names};
+        let tx = vec![vec![0, 1, 2], vec![0, 1, 2], vec![0, 1], vec![1, 3], vec![3]];
+        let mut got: Vec<(Vec<u32>, Vec<u32>)> = closed_sets(&tx, 4, 2).into_iter().map(|c| (c.items, c.tids)).collect();
+        got.sort();
+        assert_eq!(got, vec![(vec![0, 1], vec![0, 1, 2]), (vec![0, 1, 2], vec![0, 1])], "{{1,3}} has support 1; singletons are not reported");
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_names("R #1 #0 #2", &n(&["a", "b"])), "R b a #2");
+        assert_eq!(with_names("C #0 #1 ‹#0,#1› (f #1)", &n(&["E", "_"])), "C E ‹E› (f)", "anonymous binders are dropped");
+    }
+
+    #[test]
+    fn concepts_writes_every_use() {
+        use crate::concepts::{run, Opts};
+        let dir = std::env::temp_dir().join(format!("lcas-concepts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, f) = ("0".repeat(31) + "a", "0".repeat(31) + "b", "0".repeat(31) + "f");
+        // P.x: binders 0 = α, 1 = [A α], 2 = [B α]; P.y the other way round,
+        // with an extra variable; P.z only has A; P.w has [F α] needed by [A α].
+        // Columns: name idx info hash refs names specific origin text.
+        let rows = [
+            format!("P.x\t1\t3\t{a}\t0\tα\t-\t-\tA #0"),
+            format!("P.x\t2\t3\t{b}\t0\tα\t-\t-\tB #0"),
+            format!("P.y\t2\t3\t{b}\t1\tβ\t-\t-\tB #0"),
+            format!("P.y\t3\t3\t{a}\t1\tβ\t-\t-\tA #0"),
+            format!("P.z\t1\t3\t{a}\t0\tα\t-\t-\tA #0"),
+            format!("P.w\t1\t3\t{f}\t0\tα\t-\t-\tF #0"),
+            format!("P.w\t2\t3\t{a}\t0,1\tα,_\t-\t-\tA #0 #1"),
+            // A structure field and a generated instance: left out.
+            format!("P.S.fld\t1\t3\t{a}\t0\tα\t-\tf\tA #0"),
+            format!("P.S.fld\t2\t3\t{b}\t0\tα\t-\tf\tB #0"),
+            format!("P.instFoo\t1\t3\t{a}\t0\tα\t-\ti\tA #0"),
+            format!("P.instFoo\t2\t3\t{b}\t0\tα\t-\ti\tB #0"),
+            format!("Lib.q\t1\t3\t{a}\t0\tα\t-\t-\tA #0"),
+        ];
+        std::fs::write(dir.join("hyps.tsv"), format!("name\tidx\tinfo\thash\trefs\tnames\tspecific\torigin\ttext\n{}\n", rows.join("\n"))).unwrap();
+        std::fs::write(dir.join("locations.tsv"), "name\tfile\tline\tend\nP.x\tP/X.lean\t3\t4\nP.y\tP/Y.lean\t7\t9\n").unwrap();
+        std::fs::write(dir.join("structs.tsv"), format!("name\tfields\thashes\nP.AB\t3\t{a},{b},{f}\nP.A\t1\t{a}\n")).unwrap();
+        run(&dir, &Opts { prefixes: vec!["P.".into()], min_theorems: 2, library_common: 1, top: 5, include_library: false });
+        let concepts = std::fs::read_to_string(dir.join("concepts.tsv")).unwrap();
+        let lines: Vec<&str> = concepts.lines().collect();
+        assert_eq!(lines.len(), 2, "one candidate: {{A, B}} (P.w's F is a prerequisite and its A is another item)");
+        let cols: Vec<&str> = lines[1].split('\t').collect();
+        // fingerprint family files top_file theorems size implied library_common variants variable hypotheses named_by sample
+        assert_eq!(cols[0], cols[1], "its own family");
+        assert_eq!((cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8]), ("2", "0.50", "2", "2", "1.00", "1", "1"), "fields and instances don't count");
+        assert_eq!((cols[9], cols[10], cols[11]), ("α", "A α [lib] ; B α", "P.AB"), "named after the first use; P.AB bundles A and B");
+        let uses = std::fs::read_to_string(dir.join("concept_uses.tsv")).unwrap();
+        let mut u: Vec<String> = uses.lines().skip(1).map(|l| l.split('\t').skip(1).collect::<Vec<_>>().join(" ")).collect();
+        u.sort();
+        assert_eq!(u, vec!["P.x P/X.lean:3 0 1,2", "P.y P/Y.lean:7 1 3,2"], "binders in the order of the hypotheses column");
+        // Library-only sets are left out unless asked for.
+        run(&dir, &Opts { prefixes: vec!["P.".into()], min_theorems: 2, library_common: 0, top: 5, include_library: false });
+        assert_eq!(std::fs::read_to_string(dir.join("concepts.tsv")).unwrap().lines().count(), 1);
+        run(&dir, &Opts { prefixes: vec!["P.".into()], min_theorems: 2, library_common: 0, top: 5, include_library: true });
+        assert_eq!(std::fs::read_to_string(dir.join("concepts.tsv")).unwrap().lines().count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_uses_are_one_row_and_singles_are_reported() {
+        use crate::concepts::{run, Opts};
+        let dir = std::env::temp_dir().join(format!("lcas-concepts-dup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (r, s, k) = ("0".repeat(31) + "1", "0".repeat(31) + "2", "0".repeat(31) + "3");
+        // R x y and S x y: the same two hypotheses reached through x and
+        // through y, in three theorems; K x 5 has a literal, in three files.
+        let mut rows = Vec::new();
+        for t in ["P.a", "P.b", "P.c"] {
+            rows.push(format!("{t}\t2\t0\t{r}\t0,1\tx,y\t-\t-\tR #0 #1"));
+            rows.push(format!("{t}\t3\t0\t{s}\t0,1\tx,y\t-\t-\tS #0 #1"));
+            rows.push(format!("{t}\t4\t0\t{k}\t0\tx\ts\t-\tK #0 5"));
+        }
+        std::fs::write(dir.join("hyps.tsv"), format!("name\tidx\tinfo\thash\trefs\tnames\tspecific\torigin\ttext\n{}\n", rows.join("\n"))).unwrap();
+        std::fs::write(dir.join("locations.tsv"), "name\tfile\tline\tend\nP.a\tA.lean\t1\t1\nP.b\tB.lean\t1\t1\nP.c\tC.lean\t1\t1\n").unwrap();
+        run(&dir, &Opts { prefixes: vec!["P.".into()], min_theorems: 3, library_common: 100, top: 5, include_library: false });
+        let concepts = std::fs::read_to_string(dir.join("concepts.tsv")).unwrap();
+        let rows: Vec<Vec<&str>> = concepts.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+        // About x: {R, S, K}; about y: {R, S}. Nested, so one family.
+        let families: std::collections::HashSet<&str> = rows.iter().map(|r| r[1]).collect();
+        assert_eq!(families.len(), 1, "nested sets share a family: {:?}", rows);
+        let recurring = std::fs::read_to_string(dir.join("recurring.tsv")).unwrap();
+        let rec: Vec<&str> = recurring.lines().skip(1).collect();
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].contains("\t3\t3\tK x 5\t"), "{}", rec[0]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn same_uses_through_two_variables_are_one_row() {
+        use crate::concepts::{run, Opts};
+        let dir = std::env::temp_dir().join(format!("lcas-concepts-same-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (r, s) = ("0".repeat(31) + "1", "0".repeat(31) + "2");
+        let mut rows = Vec::new();
+        for t in ["P.a", "P.b"] {
+            rows.push(format!("{t}\t2\t0\t{r}\t0,1\tx,y\t-\t-\tR #0 #1"));
+            rows.push(format!("{t}\t3\t0\t{s}\t0,1\tx,y\t-\t-\tS #0 #1"));
+        }
+        std::fs::write(dir.join("hyps.tsv"), format!("name\tidx\tinfo\thash\trefs\tnames\tspecific\torigin\ttext\n{}\n", rows.join("\n"))).unwrap();
+        run(&dir, &Opts { prefixes: vec!["P.".into()], min_theorems: 2, library_common: 100, top: 5, include_library: false });
+        let concepts = std::fs::read_to_string(dir.join("concepts.tsv")).unwrap();
+        let rows: Vec<Vec<&str>> = concepts.lines().skip(1).map(|l| l.split('\t').collect()).collect();
+        assert_eq!(rows.len(), 1, "{{R, S}} about x and about y have the same uses: {:?}", rows);
+        assert_eq!(rows[0][8], "2", "two variants merged");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn structure_fields_hash_like_hypotheses() {
+        let mut t = Tc::new();
+        pred(&mut t, "Prime");
+        pred(&mut t, "Odd");
+        // ctor: ∀ (p : Nat), Prime p → Odd p → S p
+        let ctor = t.build(&pi("p", nat(), pi("hp", app("Prime", vec![v("p")]), pi("ho", app("Odd", vec![v("p")]), app("S", vec![v("p")])))), &mut vec![]);
+        let fields = t.h.field_hashes(&t.st, &[], ctor, 1);
+        let hs = hyps(&mut t, &[("q", nat()), ("hq", app("Odd", vec![v("q")])), ("h2", app("Prime", vec![v("q")]))], eq(v("q"), v("q")));
+        assert_eq!(fields.len(), 2);
+        assert!(hs.iter().all(|h| fields.contains(&h.hash)), "a theorem's hypotheses match the structure's fields");
+    }
+
+    #[test]
+    fn locate_reads_ilean_decls() {
+        let dir = std::env::temp_dir().join(format!("lcas-locate-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lib/P")).unwrap();
+        std::fs::write(dir.join("lib/P/M.ilean"), r#"{"version":6,"module":"P.M","decls":{"P.foo":[9,0,12,5,10,6,10,9]},"directImports":[],"references":[]}"#).unwrap();
+        crate::locate::run(&[dir.join("lib")], &dir);
+        let m = crate::locate::load(&dir).unwrap();
+        assert_eq!(m.get("P.foo").map(|s| s.as_str()), Some("P/M.lean:11"), "the name's line, from 1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

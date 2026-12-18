@@ -169,6 +169,8 @@ pub struct Store {
     a: Col<u32>,
     b: Col<u32>,
     c: Col<u32>,
+    /// Binder name id of a `Pi` (0 = anonymous or not recorded).
+    bname: Col<u32>,
     /// One more than the largest loose de Bruijn index (0 = closed term).
     loose: Col<u32>,
     n_exprs: AtomicUsize,
@@ -177,6 +179,8 @@ pub struct Store {
     levels: Arena<Level>,
     level_pool: Arena<u32>,
     lit_hash: Arena<u128>,
+    /// Small natural-number literal values plus one (0 = none), for display.
+    lit_nat: Arena<u64>,
 
     // Names: prefix id and either a string (offset+1 into strbuf) or a number.
     name_pre: Arena<u32>,
@@ -192,12 +196,14 @@ impl Store {
             a: Col::new(dir, "a.map", expr_cap),
             b: Col::new(dir, "b.map", expr_cap),
             c: Col::new(dir, "c.map", expr_cap),
+            bname: Col::new(dir, "bname.map", expr_cap),
             loose: Col::new(dir, "loose.map", expr_cap),
             n_exprs: AtomicUsize::new(0),
             scratch_next: AtomicUsize::new(0),
             levels: Arena::default(),
             level_pool: Arena::default(),
             lit_hash: Arena::default(),
+            lit_nat: Arena::default(),
             name_pre: Arena::default(),
             name_str: Arena::default(),
             name_num: Arena::default(),
@@ -229,6 +235,13 @@ impl Store {
     #[inline]
     pub fn loose(&self, e: u32) -> u32 {
         self.loose.get(e as usize)
+    }
+    pub fn set_binder_name(&self, e: u32, n: u32) {
+        self.bname.set(e as usize, n);
+    }
+    /// Binder name id of a `Pi` expression (0 if none was recorded).
+    pub fn binder_name(&self, e: u32) -> u32 {
+        self.bname.get(e as usize)
     }
     /// One more than the highest expression id the export defined.
     pub fn n_exprs(&self) -> usize {
@@ -326,7 +339,21 @@ impl Store {
         self.lit_hash.get(i as usize)
     }
     pub fn push_lit(&self, h: u128) -> u32 {
-        self.lit_hash.push(h) as u32
+        self.push_lit_nat(h, None)
+    }
+    /// A literal, with its value when it is a natural number below 2^63.
+    pub fn push_lit_nat(&self, h: u128, v: Option<u64>) -> u32 {
+        let i = self.lit_hash.push(h);
+        self.lit_nat.set(i, v.map_or(0, |v| v + 1));
+        i as u32
+    }
+    /// The value of a natural-number literal, if it was small.
+    pub fn lit_nat(&self, i: u32) -> Option<u64> {
+        if (i as usize) < self.lit_nat.len() {
+            self.lit_nat.get(i as usize).checked_sub(1)
+        } else {
+            None
+        }
     }
 
     // ---- levels ----

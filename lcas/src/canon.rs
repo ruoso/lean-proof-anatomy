@@ -66,6 +66,28 @@ pub struct Canon {
     pub ties: u32,
 }
 
+/// One hypothesis of a statement (an instance or a proposition binder),
+/// hashed on its own: the binders it mentions are numbered by first
+/// occurrence within it, so the hash does not depend on the rest of the
+/// statement.
+pub struct Hyp {
+    /// Position among the leading binders.
+    pub idx: u32,
+    /// Binder info: 3 = instance implicit. Not part of the hash: `[Fact p]`
+    /// and `(h : Fact p)` are the same assumption.
+    pub info: u32,
+    pub hash: H,
+    /// Leading binders it mentions, in the order of their local numbers.
+    pub refs: Vec<u32>,
+    /// Their names as written (`_` for anonymous and instance binders).
+    pub names: Vec<String>,
+    /// It has an argument other than variables and instances: a constant or
+    /// a literal (`HasEnoughRootsOfUnity E 5040`, `Fact (Nat.Prime p)`).
+    pub specific: bool,
+    /// A rough rendering, local numbers shown as `#i`.
+    pub text: String,
+}
+
 /// An intermediate claim found inside a proof.
 pub struct Frag {
     /// b'l' for a let, b'h' for a beta-redex (`have`).
@@ -119,6 +141,8 @@ pub struct Hashing {
     lps: Vec<u32>,
     l0_memo: FxHashMap<u32, H>,
     lvl_memo: FxHashMap<u32, H>,
+    /// Hash every universe level the same (hypothesis hashing).
+    erase_levels: bool,
     pub unknown_refs: u64,
 }
 
@@ -130,6 +154,7 @@ impl Hashing {
             lps: Vec::new(),
             l0_memo: FxHashMap::default(),
             lvl_memo: FxHashMap::default(),
+            erase_levels: false,
             unknown_refs: 0,
         }
     }
@@ -152,6 +177,7 @@ impl Hashing {
             lps: Vec::new(),
             l0_memo: FxHashMap::default(),
             lvl_memo: FxHashMap::default(),
+            erase_levels: false,
             unknown_refs: 0,
         }
     }
@@ -194,6 +220,9 @@ impl Hashing {
     }
 
     pub fn level(&mut self, st: &Store, l: u32) -> H {
+        if self.erase_levels {
+            return Hasher::new(b"l*").done();
+        }
         if let Some(&h) = self.lvl_memo.get(&l) {
             return h;
         }
@@ -689,6 +718,69 @@ impl Hashing {
         }
     }
 
+    /// The hypotheses of a declaration type: leading binders that are
+    /// instance implicit or whose type is a proposition. The declaration
+    /// context must already be set (`statement` does it).
+    pub fn hypotheses(&mut self, st: &Store, ty: u32) -> Vec<Hyp> {
+        let mut out = Vec::new();
+        // Universe levels are erased, so the memo of level-sensitive hashes
+        // is set aside and restored.
+        let saved = std::mem::take(&mut self.l0_memo);
+        self.erase_levels = true;
+        let mut e = st.strip(ty);
+        let mut k = 0usize;
+        let mut binders: Vec<u32> = Vec::new();
+        while st.kind(e) == K::Pi {
+            let (t, info) = (st.a(e), st.c(e));
+            binders.push(e);
+            if info == 3 || self.is_prop_claim(st, t) {
+                let (hash, refs) = self.hyp_hash(st, t, k);
+                let names = refs.iter().map(|&r| binder_label(st, binders[r as usize])).collect();
+                let mut text = String::new();
+                show(st, t, 0, k, &refs, &mut text, 0);
+                out.push(Hyp { idx: k as u32, info, hash, refs, names, specific: specific(st, t, true), text });
+            }
+            k += 1;
+            e = st.strip(st.b(e));
+        }
+        self.erase_levels = false;
+        self.l0_memo = saved;
+        out
+    }
+
+    /// Hash of a binder type `t` at telescope position `k`, as a hypothesis:
+    /// binders it mentions numbered by first occurrence. Levels must be
+    /// erased by the caller.
+    fn hyp_hash(&mut self, st: &Store, t: u32, k: usize) -> (H, Vec<u32>) {
+        let toks = vec![Tok::None; k];
+        let mut prov = Some(Vec::new());
+        let mut memo = FxHashMap::default();
+        let h = Hasher::new(b"hy").h(self.th(st, t, 0, k, &toks, &mut prov, &mut memo)).done();
+        (h, prov.unwrap().into_iter().map(|x| x as u32).collect())
+    }
+
+    /// The fields of a structure, hashed as hypotheses over its parameters:
+    /// the hash of every binder of the constructor type after the
+    /// parameters. A set of hypotheses inside this set is something the
+    /// structure already bundles.
+    pub fn field_hashes(&mut self, st: &Store, lps: &[u32], ctor_ty: u32, nparams: u32) -> Vec<H> {
+        self.set_context(lps);
+        self.erase_levels = true;
+        let mut out = Vec::new();
+        let mut e = st.strip(ctor_ty);
+        let mut k = 0usize;
+        while st.kind(e) == K::Pi {
+            if k >= nparams as usize {
+                out.push(self.hyp_hash(st, st.a(e), k).0);
+            }
+            k += 1;
+            e = st.strip(st.b(e));
+        }
+        self.erase_levels = false;
+        self.l0_memo.clear();
+        out
+    }
+
     /// Canonical statement and clauses of a theorem's type.
     pub fn statement(&mut self, st: &Store, d: &Decl) -> (Canon, Vec<Canon>) {
         self.set_context(&d.level_params);
@@ -703,5 +795,197 @@ impl Hashing {
             Vec::new()
         };
         (whole, clauses)
+    }
+}
+
+/// Last component of a constant name, keeping the namespace when the last
+/// component alone would be uninformative (`Foo.mk`, `Bar.1`).
+fn short_name(full: &str) -> String {
+    let parts: Vec<&str> = full.split('.').collect();
+    let n = parts.len();
+    if n >= 2 && (parts[n - 1].len() <= 3 || parts[n - 1].chars().all(|c| c.is_ascii_digit())) {
+        format!("{}.{}", parts[n - 2], parts[n - 1])
+    } else {
+        parts[n - 1].to_string()
+    }
+}
+
+const SHOW_MAX: usize = 160;
+
+/// A rough rendering of `e` for reports: applications in prefix form,
+/// instance and type arguments dropped (`@HAdd.hAdd ℝ ℝ ℝ inst a b` shows as
+/// `hAdd a b`), telescope references as `#i` in the order of `refs`, inner
+/// binders as `x0`, `x1`, … (by depth). Truncated.
+#[allow(clippy::too_many_arguments)]
+fn show(st: &Store, e: u32, d: u32, ctx_len: usize, refs: &[u32], out: &mut String, depth: u32) {
+    if out.len() > SHOW_MAX {
+        return;
+    }
+    match st.kind(e) {
+        K::BVar => {
+            let j = st.a(e);
+            if j < d {
+                out.push_str(&format!("x{}", d - 1 - j));
+            } else {
+                let k = (ctx_len - 1 - (j - d) as usize) as u32;
+                match refs.iter().position(|&r| r == k) {
+                    Some(i) => out.push_str(&format!("#{}", i)),
+                    None => out.push('?'),
+                }
+            }
+        }
+        K::Sort => out.push_str("Sort"),
+        K::Const => out.push_str(&short_name(&st.name(st.a(e)))),
+        K::NatLit => match st.lit_nat(st.a(e)) {
+            Some(v) => out.push_str(&v.to_string()),
+            None => out.push_str("<nat>"),
+        },
+        K::StrLit => out.push_str("<str>"),
+        K::App => {
+            let mut args = Vec::new();
+            let head = st.app_spine(e, &mut args);
+            // OfNat.ofNat T n inst shows as n.
+            if st.kind(head) == K::Const && args.len() == 3 && st.name(st.a(head)) == "OfNat.ofNat" {
+                show(st, args[1], d, ctx_len, refs, out, depth);
+                return;
+            }
+            // Instance and type arguments are left out when closed; when
+            // they mention variables they show as the variables, ‹#1›, so
+            // that different instance paths stay visible.
+            let shown: Vec<u32> = args.iter().copied().filter(|&a| !is_noise(st, a) || st.loose(a) > 0).collect();
+            let paren = depth > 0 && !shown.is_empty();
+            if paren {
+                out.push('(');
+            }
+            show(st, head, d, ctx_len, refs, out, depth + 1);
+            for a in shown {
+                out.push(' ');
+                if is_noise(st, a) {
+                    let mut vs = Vec::new();
+                    var_labels(st, a, d, ctx_len, refs, &mut vs);
+                    out.push_str(&format!("‹{}›", vs.join(",")));
+                } else {
+                    show(st, a, d, ctx_len, refs, out, depth + 1);
+                }
+            }
+            if paren {
+                out.push(')');
+            }
+        }
+        K::Lam | K::Pi => {
+            out.push_str(if st.kind(e) == K::Lam { "(fun x" } else { "(∀ x" });
+            out.push_str(&d.to_string());
+            out.push_str(" : ");
+            show(st, st.a(e), d, ctx_len, refs, out, 0);
+            out.push_str(", ");
+            show(st, st.b(e), d + 1, ctx_len, refs, out, 0);
+            out.push(')');
+        }
+        K::Let => show(st, st.c(e), d + 1, ctx_len, refs, out, depth),
+        K::Proj => {
+            show(st, st.c(e), d, ctx_len, refs, out, depth + 1);
+            out.push_str(&format!(".{}", st.b(e) + 1));
+        }
+        K::MData => show(st, st.a(e), d, ctx_len, refs, out, depth),
+        K::Undef => out.push('?'),
+    }
+    if out.len() > SHOW_MAX && !out.ends_with('…') {
+        out.truncate(out.char_indices().take_while(|&(i, _)| i < SHOW_MAX).last().map_or(0, |(i, c)| i + c.len_utf8()));
+        out.push('…');
+    }
+}
+
+/// Arguments not worth showing: types (constants like `ℝ`, sorts) and
+/// instance terms (constants whose name starts with `inst`, parent
+/// projections like `toCommRing`, or applications of them).
+fn is_noise(st: &Store, a: u32) -> bool {
+    let mut args = Vec::new();
+    let h = st.app_spine(a, &mut args);
+    match st.kind(h) {
+        K::Sort => true,
+        K::Const => {
+            let n = st.name(st.a(h));
+            let last = n.rsplit('.').next().unwrap_or("");
+            let parent = last.len() > 2 && last.starts_with("to") && last[2..].starts_with(|c: char| c.is_ascii_uppercase() || c == '_');
+            last.starts_with("inst") || parent || (args.is_empty() && is_type_name(&n))
+        }
+        _ => false,
+    }
+}
+
+fn is_type_name(n: &str) -> bool {
+    matches!(n, "Nat" | "Int" | "Real" | "Complex" | "Rat" | "Bool" | "Prop" | "ENNReal" | "NNReal" | "EReal" | "ZMod" | "Fin")
+}
+
+/// Labels of the variables `e` mentions, in first-occurrence order:
+/// telescope references as `#i`, inner binders as `xN`.
+fn var_labels(st: &Store, e: u32, d: u32, ctx_len: usize, refs: &[u32], out: &mut Vec<String>) {
+    if st.loose(e) == 0 {
+        return;
+    }
+    match st.kind(e) {
+        K::BVar => {
+            let j = st.a(e);
+            let l = if j < d {
+                format!("x{}", d - 1 - j)
+            } else {
+                let k = (ctx_len - 1 - (j - d) as usize) as u32;
+                refs.iter().position(|&r| r == k).map_or("?".to_string(), |i| format!("#{}", i))
+            };
+            if !out.contains(&l) {
+                out.push(l);
+            }
+        }
+        K::App => {
+            var_labels(st, st.a(e), d, ctx_len, refs, out);
+            var_labels(st, st.b(e), d, ctx_len, refs, out);
+        }
+        K::Lam | K::Pi => {
+            var_labels(st, st.a(e), d, ctx_len, refs, out);
+            var_labels(st, st.b(e), d + 1, ctx_len, refs, out);
+        }
+        K::Let => {
+            var_labels(st, st.a(e), d, ctx_len, refs, out);
+            var_labels(st, st.b(e), d, ctx_len, refs, out);
+            var_labels(st, st.c(e), d + 1, ctx_len, refs, out);
+        }
+        K::Proj => var_labels(st, st.c(e), d, ctx_len, refs, out),
+        K::MData => var_labels(st, st.a(e), d, ctx_len, refs, out),
+        _ => {}
+    }
+}
+
+/// Does `e` have an argument that is a constant or a literal, outside
+/// instance and type arguments? The head of the whole term (`top`) doesn't
+/// count.
+fn specific(st: &Store, e: u32, top: bool) -> bool {
+    match st.kind(e) {
+        K::NatLit | K::StrLit => true,
+        K::Const => !top && !is_type_name(&st.name(st.a(e))),
+        K::App => {
+            let mut args = Vec::new();
+            let head = st.app_spine(e, &mut args);
+            specific(st, head, top) || args.iter().any(|&a| !is_noise(st, a) && specific(st, a, false))
+        }
+        // The body of a ∀ is a statement of its own: its head doesn't count.
+        K::Lam | K::Pi => specific(st, st.a(e), false) || specific(st, st.b(e), true),
+        K::Proj => specific(st, st.c(e), false),
+        K::MData => specific(st, st.a(e), top),
+        _ => false,
+    }
+}
+
+/// A binder's name for display: `_` for anonymous, instance (`inst…`) and
+/// hygienic names.
+fn binder_label(st: &Store, pi: u32) -> String {
+    let n = st.binder_name(pi);
+    if n == 0 {
+        return "_".into();
+    }
+    let s = st.name(n);
+    if s.is_empty() || s.starts_with("inst") || s.contains("_@") || s.contains("_hyg") {
+        "_".into()
+    } else {
+        s
     }
 }

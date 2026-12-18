@@ -5,16 +5,19 @@
 //!   zstd -dc export.ndjson.zst | lcas bridges WORKDIR OUTDIR
 //!   lcas classify OUTDIR --out LIBRARY_FILE [--reference REF_OUTDIR --reference-project PREFIX] [--known NAMES_FILE]
 //!   lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...
+//!   lcas locate OUTDIR ILEAN_DIR...
+//!   lcas concepts OUTDIR [--project PREFIX]... [--library FILE] [--min-theorems N] [--library-common N] [--top N] [--include-library]
 //!   lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--max-nodes N] [--min-frac F]
 //!
 //! `scan` streams a lean4export 3.x NDJSON export, computes L0 content hashes
 //! for every declaration and L1 canonical statements and clauses for every
-//! theorem, and writes OUTDIR/decls.tsv and OUTDIR/clauses.tsv. Large
+//! theorem, and writes OUTDIR/decls.tsv, OUTDIR/clauses.tsv and the
+//! hypotheses of every theorem to OUTDIR/hyps.tsv. Large
 //! expression columns live in sparse files in WORKDIR (which must be on a
 //! real disk, not tmpfs). `report` groups duplicates and finds subsumed
 //! clauses.
 
-use lcas::{bridge, canon, closure, fanout, graph, hash, parse, permute, report, store};
+use lcas::{bridge, canon, closure, concepts, fanout, locate, graph, hash, parse, permute, report, store};
 
 use canon::{Canon, Hashing};
 use hash::hex;
@@ -28,7 +31,7 @@ use store::Store;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas classify OUTDIR --out LIBRARY_FILE [--reference REF_OUTDIR --reference-project PREFIX]... [--known NAMES_FILE]... [--library-module M]...\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N] [--work DIR] [--block-bits N] [--jobs N]"
+        "usage:\n  zstd -dc EXPORT | lcas scan WORKDIR OUTDIR [--cap EXPRS] [--selftest-every N] [--fragments] [--jobs N]\n  lcas report OUTDIR [--project PREFIX]... [--library NAMES_FILE]\n  zstd -dc EXPORT | lcas bridges WORKDIR OUTDIR\n  lcas classify OUTDIR --out LIBRARY_FILE [--reference REF_OUTDIR --reference-project PREFIX]... [--known NAMES_FILE]... [--library-module M]...\n  lcas dom OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--top N] [--chain NAME]...\n  lcas locate OUTDIR ILEAN_DIR...\n  lcas concepts OUTDIR [--project PREFIX]... [--library FILE] [--min-theorems N] [--library-common N] [--top N] [--include-library]\n  lcas fanout OUTDIR [--root NAME] [--project PREFIX]... [--library FILE] [--max-nodes N] [--min-frac F] [--max-children N]\n  lcas balance OUTDIR [--project PREFIX]... [--library FILE] [--top N] [--work DIR] [--block-bits N] [--jobs N]"
     );
     std::process::exit(2)
 }
@@ -69,6 +72,36 @@ fn main() {
                 let dir = PathBuf::from(&args[2]);
                 let work = work.unwrap_or_else(|| dir.clone());
                 fanout::run_balance(&dir, &work, &prefixes, top, &cp)
+            }
+            Some("locate") => {
+                if args.len() < 4 {
+                    usage();
+                }
+                let dirs: Vec<PathBuf> = args[3..].iter().map(PathBuf::from).collect();
+                locate::run(&dirs, &PathBuf::from(&args[2]))
+            }
+            Some("concepts") => {
+                if args.len() < 3 {
+                    usage();
+                }
+                let mut o = concepts::Opts { prefixes: Vec::new(), min_theorems: 15, library_common: 100, top: 30, include_library: false };
+                let mut it = args[3..].iter();
+                while let Some(a) = it.next() {
+                    let mut val = || it.next().unwrap_or_else(|| usage()).clone();
+                    match a.as_str() {
+                        "--project" => o.prefixes.push(val()),
+                        "--library" => {
+                            let n = report::load_library(&PathBuf::from(val()));
+                            eprintln!("library names: {}", n);
+                        }
+                        "--min-theorems" => o.min_theorems = val().parse().ok().filter(|&n| n >= 2).unwrap_or_else(|| usage()),
+                        "--library-common" => o.library_common = val().parse().unwrap_or_else(|_| usage()),
+                        "--top" => o.top = val().parse().unwrap_or_else(|_| usage()),
+                        "--include-library" => o.include_library = true,
+                        _ => usage(),
+                    }
+                }
+                concepts::run(&PathBuf::from(&args[2]), &o)
             }
             Some("fanout") => {
                 if args.len() < 3 {
@@ -230,6 +263,7 @@ enum Item {
 struct ThmOut {
     row: String,
     clauses: Vec<u8>,
+    hyps: Vec<u8>,
     frags: Vec<u8>,
     tie: bool,
     n_frags: u64,
@@ -241,6 +275,26 @@ struct Totals {
     ties: u64,
     frags: u64,
     skipped: u64,
+}
+
+/// Where a theorem comes from, as far as the kernel term shows: `f` for a
+/// structure field's projection (`fun … self => self.i`), `i` for an
+/// instance with a generated name (`inst…`), `-` otherwise.
+fn decl_origin(st: &Store, name: &str, d: &parse::Decl) -> char {
+    if let Some(mut v) = d.value {
+        v = st.strip(v);
+        while st.kind(v) == store::K::Lam {
+            v = st.strip(st.b(v));
+        }
+        if st.kind(v) == store::K::Proj && st.kind(st.strip(st.c(v))) == store::K::BVar {
+            return 'f';
+        }
+    }
+    let last = lcas::report::unprivate(name).rsplit('.').next().unwrap_or("");
+    if last.len() > 4 && last.starts_with("inst") && last[4..].starts_with(|c: char| c.is_ascii_uppercase()) {
+        return 'i';
+    }
+    '-'
 }
 
 fn thm_out(st: &Store, h: &mut Hashing, name: &str, content: hash::H, d: &parse::Decl, fragments: bool) -> ThmOut {
@@ -268,6 +322,25 @@ fn thm_out(st: &Store, h: &mut Hashing, name: &str, content: hash::H, d: &parse:
             clause_row(&mut cl, name, &i.to_string(), c);
         }
     }
+    let mut hy = Vec::new();
+    let origin = decl_origin(st, name, d);
+    for x in h.hypotheses(st, d.ty) {
+        let refs: Vec<String> = x.refs.iter().map(|r| r.to_string()).collect();
+        writeln!(
+            hy,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            name,
+            x.idx,
+            x.info,
+            hex(x.hash),
+            refs.join(","),
+            x.names.iter().map(|n| n.replace(['\t', '\n', ','], " ")).collect::<Vec<_>>().join(","),
+            if x.specific { 's' } else { '-' },
+            origin,
+            x.text.replace(['\t', '\n'], " ")
+        )
+        .unwrap();
+    }
     let (mut fr, mut n_frags, mut skipped) = (Vec::new(), 0, 0);
     if fragments {
         let mut frags = Vec::new();
@@ -279,7 +352,7 @@ fn thm_out(st: &Store, h: &mut Hashing, name: &str, content: hash::H, d: &parse:
         }
         n_frags = frags.len() as u64;
     }
-    ThmOut { row, clauses: cl, frags: fr, tie: ties > 0, n_frags, skipped }
+    ThmOut { row, clauses: cl, hyps: hy, frags: fr, tie: ties > 0, n_frags, skipped }
 }
 
 fn scan(args: &[String]) {
@@ -315,6 +388,10 @@ fn scan(args: &[String]) {
     let mut fc = BufWriter::new(File::create(out.join("clauses.tsv")).unwrap());
     writeln!(fd, "name\tkind\tcontent\tstmt\tkey\tbinders\tnum\tcomps\tclauses\tties\troles").unwrap();
     writeln!(fc, "name\tclause\tkey\tcomps").unwrap();
+    let mut fh = BufWriter::new(File::create(out.join("hyps.tsv")).unwrap());
+    writeln!(fh, "name\tidx\tinfo\thash\trefs\tnames\tspecific\torigin\ttext").unwrap();
+    let mut fs = BufWriter::new(File::create(out.join("structs.tsv")).unwrap());
+    writeln!(fs, "name\tfields\thashes").unwrap();
     let mut ff = if fragments {
         let mut w = BufWriter::new(File::create(out.join("frags.tsv")).unwrap());
         writeln!(w, "name\tkind\tdepth\tkey\tcomps\tvia").unwrap();
@@ -373,6 +450,7 @@ fn scan(args: &[String]) {
                         Err(o) => {
                             fd.write_all(o.row.as_bytes()).unwrap();
                             fc.write_all(&o.clauses).unwrap();
+                            fh.write_all(&o.hyps).unwrap();
                             if let Some(w) = ff.as_mut() {
                                 w.write_all(&o.frags).unwrap();
                             }
@@ -388,6 +466,7 @@ fn scan(args: &[String]) {
             assert!(pending.is_empty(), "declarations lost in the pipeline");
             fd.flush().unwrap();
             fc.flush().unwrap();
+            fh.flush().unwrap();
             if let Some(w) = ff.as_mut() {
                 w.flush().unwrap();
             }
@@ -426,6 +505,16 @@ fn scan(args: &[String]) {
                 refs.write(idx, &targets);
             }
             let name = st_ref.name(d.name);
+            // Structures: one type, one constructor. Their fields, hashed as
+            // hypotheses, tell `concepts` which sets are already named.
+            if d.kind == DeclKind::Inductive && d.types.len() == 1 && d.ctors.len() == 1 && d.types[0].nindices == 0 {
+                let c = &d.ctors[0];
+                let hs = h.field_hashes(st_ref, &d.level_params, c.ty, c.nparams);
+                if !hs.is_empty() {
+                    let hs: Vec<String> = hs.iter().map(|&x| hex(x)).collect();
+                    writeln!(fs, "{}\t{}\t{}", name, hs.len(), hs.join(",")).unwrap();
+                }
+            }
             if d.kind != DeclKind::Thm {
                 send(Item::Row(format!("{}\t{}\t{}\t-\t-\t-\t-\t-\t-\t-\t-\n", name, d.kind.str(), hex(content))));
                 continue;
@@ -447,6 +536,7 @@ fn scan(args: &[String]) {
         }
         drop(send);
         drop(job_tx);
+        fs.flush().unwrap();
         let unknown: u64 = workers.into_iter().map(|w| w.join().expect("worker panicked")).sum();
         (writer.join().expect("writer panicked"), unknown)
     });

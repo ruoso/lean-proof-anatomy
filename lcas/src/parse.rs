@@ -135,7 +135,8 @@ pub fn parse_line(st: &Store, s: &[u8]) -> Rec_ {
             let p = find(s, key).unwrap() + key.len();
             let v = json_str(s, p);
             let h = Hasher::new(if nat { b"nat" } else { b"str" }).bytes(&v).done();
-            let li = st.push_lit(h);
+            let small = if nat { std::str::from_utf8(&v).ok().and_then(|t| t.parse::<u64>().ok()).filter(|&x| x < 1 << 63) } else { None };
+            let li = st.push_lit_nat(h, small);
             st.set_expr(id, if nat { K::NatLit } else { K::StrLit }, li, 0, 0);
         } else if rest.starts_with(b"mdata\"") {
             // The wrapped expression is the last "expr": key on the line.
@@ -158,6 +159,7 @@ pub fn parse_line(st: &Store, s: &[u8]) -> Rec_ {
         let ie = find(s, b"},\"ie\":").expect("forallE ie");
         let id = num_after(&s[ie..], b"\"ie\":");
         st.set_expr(id, K::Pi, num_after(s, b"\"type\":"), num_after(s, b"\"body\":"), binder_info(s));
+        st.set_binder_name(id, num_after(s, b"\"name\":"));
         Rec_::Other
     } else if k.starts_with(b"const\":") {
         let id = num_after(s, b"\"ie\":");

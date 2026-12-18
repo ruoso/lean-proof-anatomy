@@ -5,12 +5,14 @@
 pub mod bridge;
 pub mod canon;
 pub mod classify;
+pub mod concepts;
 pub mod closure;
 pub mod dom;
 pub mod fanout;
 pub mod flow;
 pub mod graph;
 pub mod hash;
+pub mod locate;
 pub mod nodes;
 pub mod parse;
 pub mod permute;
