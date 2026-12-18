@@ -180,8 +180,8 @@ No display or GPU is needed, so the same images can be produced on a server or i
 ### Build
 
 ```sh
-cd lcas     && cargo build --release -j 8
-cd lcas-viz && cargo build --release -j 8
+(cd lcas && cargo build --release -j 8)
+(cd lcas-viz && cargo build --release -j 8)
 ```
 
 Always give `-j` a number: an unbounded `-j` can start more compiler processes than the machine's memory can hold.
